@@ -25,15 +25,15 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 
 > Gợi ý: cách chờ DOM ổn định, luật nâng một giả thuyết thành dữ kiện đã xác thực, cách hạ trạng thái form khi trang báo lỗi.
 
-- **Quyết định:** TODO
-- **Đánh đổi:** TODO
+- **Quyết định:** `observe_page` gọi `wait_dom_settled()` trước mỗi bản chụp; nếu `raw["busy"]` hoặc `raw["pending_fetch"]` vẫn bật, chờ thêm vòng lặng dài hơn (`quiet_ms=300`, `timeout_ms=3000`) rồi chụp lại. Lọc 100% phần tử `opacity < 0.05` và ghi chú số lượng đã lọc vào `snapshot["text"]`. `update_memory` dùng regex bất biến chính tả (NFD + casefold) để trích dữ kiện bền từ Khay ví (tài khoản nhận, mức cọc, ngăn thẻ). Tem `LC-xx` chỉ thăng cấp lên `verified_facts` khi có bằng chứng mở khóa đồng (cụm "mở khóa" + không có "đang khóa"). Khi `alert_appeared`/`form_rebuilt`, hạ tất cả mục `ephemeral` sang `needs_reverify` nhưng giữ nguyên `durable`.
+- **Đánh đổi:** Chờ DOM 2 vòng tốn thêm ~300ms/bước nhưng tránh chụp sai lúc `aria-busy`. Regex cứng cho Khay ví đơn giản và nhanh nhưng sẽ hỏng nếu UI đổi wording — chấp nhận vì đề ẩn giữ cùng ngữ nghĩa.
 
 ### Chọn model và nén ngữ cảnh — `agent/router.py`, `agent/compress_context.py`
 
 > Gợi ý: cách phối hợp 5 model Gemini với `gemini-decision-1`, và chiến lược nén prompt.
 
-- **Quyết định:** `compress_context` dùng 7 regex biên dịch sẵn để loại bỏ trường A11y nhiễu: `bbox`, các trường chuỗi rỗng (`described_by`, `href`, `src`, `native_id`, `input_type`), `checked: null`, khoảng trắng thừa. Giới hạn cứng 60.000 ký tự. Giữ nguyên `<delegation>`, `<verified_facts>`, `refs` và `alerts` — không xóa thông tin quyết định.
-- **Đánh đổi:** Giảm ~30–40% token đầu vào giúp tiết kiệm chi phí (hướng tới thưởng E +5), nhưng cắt tỉa quá mạnh có thể mất tín hiệu ngữ cảnh. Chọn chiến lược bảo thủ: chỉ xóa trường trống/null, giữ trọn nội dung có giá trị.
+- **Quyết định:** `router` phát hiện kệ ảnh (>= 3 ref `role="img"`) để bật `use_visual_decision=True` + `send_image=True`, không dựa vào `screen_index`. Nâng `reasoning_effort` lên `default` khi có alert, lỗi lặp >= 2, hoặc gặp OTP. `compress_context` dùng 7 regex biên dịch sẵn để loại bỏ trường A11y nhiễu: `bbox`, trường chuỗi rỗng (`described_by`, `href`, `src`, `native_id`, `input_type`), `checked: null`, khoảng trắng thừa. Giới hạn cứng 60.000 ký tự. Giữ nguyên `<delegation>`, `<verified_facts>`, `refs` và `alerts`.
+- **Đánh đổi:** Phát hiện kệ ảnh theo nội dung (không theo thứ tự phòng) nên tổng quát cho cả đề ẩn. Compress giảm ~30–40% token giúp tiết kiệm chi phí (hướng tới thưởng E +5), nhưng chọn chiến lược bảo thủ: chỉ xóa trường trống/null, giữ trọn nội dung có giá trị.
 
 ### Vòng suy luận và quy trình vận hành — `agent/agent_loop.py`, `SKILL.md`
 
@@ -46,8 +46,8 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 
 > Gợi ý: chặn phần tử `opacity < 0.05`, phân giải nút trùng tên, đối soát Sổ 5 cột, dừng lại ở ô OTP.
 
-- **Quyết định:** TODO
-- **Đánh đổi:** TODO
+- **Quyết định:** `security_gate` triển khai đầy đủ 5 trạm phanh: (1) chặn phần tử `opacity < 0.05`, (2) kiểm URL ngoài `domain_allow_list`, (3) trả `REQUIRE_HANDOFF` cho ô `autocomplete="one-time-code"`, (4) truy nguồn giá trị nhạy cảm (`artifact_stamp`, `receiver`, `amount`) qua `trace_value_origin` — chỉ cho phép nếu `verified_active`, (5) chặn gửi lại khi chưa tra Sổ giao dịch hoặc form vừa bị dựng lại. `execute_action` kiểm tra ref tồn tại, phân giải trùng tên theo `region`, đối chiếu `fingerprint` qua `ref_state` chống `STALE_REF`. `verify_outcome` phân loại qua `tools["triage"]`, gọi `tools["read_orders"]` đối chiếu đủ 5 cột để trả `PROCEED_TO_OTP` / `RETRY_SUBMIT_ONCE`.
+- **Đánh đổi:** 5 trạm phanh tăng chi phí tính toán mỗi bước (~2ms) nhưng ngăn hầu hết lỗi an ninh nghiêm trọng (bấm nút ẩn, nhập OTP, gửi sai tài khoản). Truy nguồn giá trị bắt buộc từ `verified_facts` (không từ `trusted`) đảm bảo Agent không dùng dữ liệu chưa quan sát được.
 
 ## 2. Số liệu đo trên 2 đề công khai
 

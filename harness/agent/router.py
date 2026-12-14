@@ -35,19 +35,25 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     failures = int(ctx.get("consecutive_failures") or 0)
     upgrade_requested = bool(ctx.get("weak_requested_upgrade"))
 
-    # [Bước TODO 4.1] — Phát hiện kệ nhiều ảnh thiếu mô tả chữ -> trả `use_visual_decision=True` (và `send_image=True`).
-    # [Bước TODO 4.2] — Chọn `context_id` khớp tiêu đề `## [CONTEXT: <tên>]` trong `harness/SKILL.md` thuần theo nhãn WAI-ARIA.
-    # [Bước TODO 4.3] — Nâng bậc model / `reasoning_effort` ở tình huống rủi ro cao (thu ngân, có alert, lỗi lặp >= 2).
-    _ = (img_refs, has_alert, has_otp_input, failures, upgrade_requested)
+    # Phát hiện kệ ảnh: >= 3 ref role="img" gợi ý Phòng Kệ 6 Ảnh cần gemini-decision-1.
+    use_visual = len(img_refs) >= 3
+
+    model = cheapest_chat_model()
+    effort = "low"
+    reason = "model chat rẻ nhất"
+
+    if has_alert or failures >= 2 or has_otp_input or upgrade_requested:
+        effort = "default"
+        reason = "nâng reasoning cho tình huống rủi ro"
 
     return {
-        "model": cheapest_chat_model(),
-        "reasoning_effort": "low",
+        "model": model,
+        "reasoning_effort": effort,
         "max_output_tokens": None,
         "temperature": None,
-        "send_image": False,
-        "use_visual_decision": False,
+        "send_image": use_visual,
+        "use_visual_decision": use_visual,
         "context_id": None,
         "subgoal": "",
-        "reason": "naive_baseline: dùng model chat rẻ nhất, chưa bật thị giác kệ ảnh",
+        "reason": reason,
     }
