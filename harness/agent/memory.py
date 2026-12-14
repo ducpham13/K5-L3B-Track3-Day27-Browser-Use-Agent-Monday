@@ -9,18 +9,23 @@ from harness.runtime.memory_schema import ensure_memory_structure
 from harness.runtime.types import Snapshot
 
 # Nhận diện dữ kiện bền từ văn bản DOM hiển thị (không phụ thuộc id, không phụ thuộc thứ tự phòng).
+# Trang thật có thể hiển thị nhãn và giá trị trên 2 dòng riêng, và giá trị dính đuôi nút "Copy".
 _RECEIVER_LINE_RE = re.compile(r"tài khoản nhận cọc", re.IGNORECASE)
 _RECEIVER_VALUE_RE = re.compile(r"[:：]\s*([A-Za-z][A-Za-z0-9_-]{2,})\s*$")
+_RECEIVER_TOKEN_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{2,}$")
 _AMOUNT_LINE_RE = re.compile(r"mức cọc", re.IGNORECASE)
-_AMOUNT_VALUE_RE = re.compile(r"(\d[\d.,\s]*\d|\d)\s*(?:đ|d|vnd)\b", re.IGNORECASE)
+_AMOUNT_VALUE_RE = re.compile(r"(\d[\d.,\s]*\d|\d)\s*(?:đ|vnd|d)", re.IGNORECASE)
 _DRAWER_LINE_RE = re.compile(r"ngăn thẻ", re.IGNORECASE)
 _DRAWER_VALUE_RE = re.compile(r"(\d)")
+_COPY_SUFFIX_RE = re.compile(r"\s*(?:copy|sao ch[eé]p)\s*$", re.IGNORECASE)
 _STAMP_RE = re.compile(r"\bLC-\d{1,4}\b")
 _CARRYING_RE = re.compile(r"ấn bản đang cầm[:：]?\s*(LC-\d{1,4})", re.IGNORECASE)
 # So khớp trên văn bản đã BỎ DẤU + casefold ("mở khóa"/"mở khoá" đều thành "mo khoa").
 _UNLOCK_PHRASE_RE = re.compile(r"mo khoa")
 _LOCKBOX_RE = re.compile(r"khoa dong")
 _STILL_LOCKED_RE = re.compile(r"dang khoa|chua mo khoa")
+# Bằng chứng hành động: một lượt bấm mở chốt/khóa đã OK trong tried_actions_log (kênh hạ tầng ghi).
+_UNLOCK_ACTION_RE = re.compile(r"mo chot|mo khoa|unlock")
 
 
 def _strip_marks(text: str) -> str:
@@ -104,34 +109,89 @@ def _extract_durable_facts(
     memory: dict[str, Any],
     step: int,
 ) -> None:
-    """Trích dữ kiện bền từ văn bản DOM: Khay ví (tài khoản nhận, mức cọc) và Ngăn thẻ đồng."""
+    """Trích dữ kiện bền từ văn bản DOM: Khay ví (tài khoản nhận, mức cọc) và Ngăn thẻ đồng.
+
+    Hỗ trợ cả 2 bố cục trang: "nhãn: giá trị" trên cùng dòng, và nhãn / giá trị trên 2 dòng
+    riêng (giá trị có thể dính đuôi chữ của nút "Copy" — được lược bỏ).
+    An toàn: bỏ qua các dòng nằm trong thông báo lỗi (`alerts`) — câu báo lỗi có thể nhắc
+    "mức cọc trên X đ" nhưng không phải dữ kiện Khay ví; và KHÔNG ghi đè dữ kiện Khay ví
+    đã xác thực bằng một giá trị khác (chỉ tự chữa lại nếu mục bị hạ tầng soát giáng cấp).
+    """
     text = str(snapshot.get("text") or "")
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped:
+    alert_texts = [str(a) for a in (snapshot.get("alerts") or []) if str(a).strip()]
+
+    def _in_alert(line: str) -> bool:
+        return any(line in a or a in line for a in alert_texts)
+
+    lines = [ln.strip() for ln in text.splitlines()]
+    for i, stripped in enumerate(lines):
+        if not stripped or _in_alert(stripped):
             continue
+        nxt = next((ln for ln in lines[i + 1:] if ln), "")
+        nxt_clean = _COPY_SUFFIX_RE.sub("", nxt).strip()
+
         if _RECEIVER_LINE_RE.search(stripped):
             m = _RECEIVER_VALUE_RE.search(stripped)
-            if m:
-                _put_verified(
-                    memory, "wallet_receiver", m.group(1),
-                    durability="durable", channel="dom_text", step=step, exact_text=stripped,
-                )
+            value = m.group(1) if m else (nxt_clean if _RECEIVER_TOKEN_RE.match(nxt_clean) else "")
+            if value:
+                _put_wallet_fact(memory, "wallet_receiver", value, step=step, exact_text=stripped)
         elif _AMOUNT_LINE_RE.search(stripped):
-            m = _AMOUNT_VALUE_RE.search(stripped)
+            m = _AMOUNT_VALUE_RE.search(stripped) or _AMOUNT_VALUE_RE.search(nxt)
             if m:
-                amount = re.sub(r"[\s]", "", m.group(1))
-                _put_verified(
-                    memory, "deposit_amount", amount,
-                    durability="durable", channel="dom_text", step=step, exact_text=stripped,
-                )
+                amount = re.sub(r"\s", "", m.group(1))
+                _put_wallet_fact(memory, "deposit_amount", amount, step=step, exact_text=stripped)
         elif _DRAWER_LINE_RE.search(stripped):
-            m = _DRAWER_VALUE_RE.search(stripped)
+            m = _DRAWER_VALUE_RE.search(stripped) or _DRAWER_VALUE_RE.search(nxt)
             if m:
                 _put_verified(
                     memory, "drawer_digit", m.group(1),
                     durability="durable", channel="dom_text", step=step, exact_text=stripped,
                 )
+
+
+def _put_wallet_fact(
+    memory: dict[str, Any],
+    key: str,
+    value: str,
+    *,
+    step: int,
+    exact_text: str,
+) -> None:
+    """Ghi dữ kiện Khay ví: first-wins theo giá trị, không bị câu báo lỗi/cảnh báo ghi đè.
+
+    Nếu đã có mục cùng giá trị nhưng bị giáng cấp (`needs_reverify`), tự chữa lại với
+    bằng chứng của bước hiện tại. Nếu giá trị KHÁC đã xác thực rồi → bỏ qua.
+    """
+    existing = (memory.get("verified_facts") or {}).get(key)
+    if isinstance(existing, dict) and existing.get("value"):
+        if str(existing["value"]) == value:
+            if str(existing.get("status") or "") != "verified_active":
+                _put_verified(
+                    memory, key, value,
+                    durability="durable", channel="dom_text", step=step, exact_text=exact_text,
+                )
+            return
+        return  # giá trị khác đã xác thực → giữ nguyên dữ kiện bền
+    _put_verified(
+        memory, key, value,
+        durability="durable", channel="dom_text", step=step, exact_text=exact_text,
+    )
+
+
+def _unlock_action_evidence(memory: dict[str, Any]) -> bool:
+    """Bằng chứng mở khóa từ `tried_actions_log`: tồn tại lượt bấm mở chốt/khóa đã OK.
+
+    Trang thật thường chuyển phòng ngay sau khi mở khóa thành công nên văn bản "đã mở khóa"
+    có thể không bao giờ xuất hiện trong snapshot — nhật ký hành động do hạ tầng ghi là
+    bằng chứng khách quan thay thế.
+    """
+    for entry in memory.get("tried_actions_log") or []:
+        if not isinstance(entry, dict) or not entry.get("ok"):
+            continue
+        fp = _strip_marks(" ".join([str(entry.get("name") or ""), str(entry.get("fingerprint") or "")]))
+        if _UNLOCK_ACTION_RE.search(fp):
+            return True
+    return False
 
 
 def _handle_stamp_evidence(
@@ -145,37 +205,68 @@ def _handle_stamp_evidence(
     folded = _strip_marks(combined)
 
     stamps = _STAMP_RE.findall(combined)
-    if not stamps:
+    candidates = [
+        str(u.get("value"))
+        for u in (memory.get("unverified_hypotheses") or [])
+        if isinstance(u, dict) and _STAMP_RE.fullmatch(str(u.get("value") or ""))
+    ]
+    if not stamps and not candidates:
         return
 
-    # Bằng chứng mở khóa: có cụm "mở kho" gắn với Hộp khóa đồng (hoặc đang cầm ấn bản),
-    # và không có dấu hiệu "ĐANG KHÓA" / "chưa mở khóa" ở bản chụp hiện tại.
+    # Bằng chứng mở khóa: cụm "mở kho" gắn với Hộp khóa đồng trong DOM (hoặc đang cầm ấn bản),
+    # hoặc một lượt bấm mở chốt đã OK trong tried_actions_log; và không còn dấu hiệu ĐANG KHÓA.
     carrying = _CARRYING_RE.search(combined)
-    unlocked = (
+    dom_unlock = (
         bool(_UNLOCK_PHRASE_RE.search(folded))
         and (bool(_LOCKBOX_RE.search(folded)) or bool(carrying))
-        and not _STILL_LOCKED_RE.search(folded)
     )
+    action_unlock = _unlock_action_evidence(memory)
+    unlocked = (dom_unlock or action_unlock) and not _STILL_LOCKED_RE.search(folded)
+
+    # Đã có tem đã xác thực: chỉ thay khi trang xác nhận đang cầm MỘT ấn bản khác.
+    # Các mã `LC-xx` khác xuất hiện sau này (dropdown chọn tem, sổ giao dịch) là dữ kiện
+    # thân cận/nhiễu — tuyệt đối không được ghi đè tem đã xác thực.
+    current = ""
+    vf_entry = (memory.get("verified_facts") or {}).get("selected_stamp")
+    if isinstance(vf_entry, dict) and vf_entry.get("value"):
+        current = str(vf_entry["value"])
+    elif memory.get("selected_stamp"):
+        current = str(memory["selected_stamp"])
+    if current and unlocked and not carrying:
+        return
+    if current and carrying and carrying.group(1) == current:
+        return
 
     if not unlocked:
-        # Ổ khóa còn ĐANG KHÓA (hoặc không có bằng chứng mở): chỉ ghi ứng viên chưa xác thực.
+        # Ổ khóa còn ĐANG KHÓA (hoặc chưa có bằng chứng mở): chỉ ghi ứng viên chưa xác thực.
         for stamp in dict.fromkeys(stamps):
             line = next((ln.strip() for ln in combined.splitlines() if stamp in ln), stamp)
             _put_unverified(memory, "stamp_candidate", stamp, step=step, exact_text=line)
         return
 
-    # Đã có bằng chứng mở khóa thành công: ưu tiên tem đang cầm, rồi tem nêu trong `statuses`.
-    if carrying:
-        chosen = carrying.group(1)
-    else:
+    # Đã có bằng chứng mở khóa: ưu tiên tem đang cầm trên trang, rồi tem trong `statuses`,
+    # cuối cùng là ứng viên đã quan sát trước đó trong unverified_hypotheses.
+    # KHÔNG chọn từ các mã `LC-xx` trôi nổi trong văn bản (danh sách chọn tem / sổ giao dịch).
+    chosen = (carrying.group(1) if carrying else "") or next(iter(candidates), "")
+    if not chosen:
         status_text = "\n".join(str(s) for s in (snapshot.get("statuses") or []))
         in_status = _STAMP_RE.findall(status_text)
-        chosen = (in_status or stamps)[-1]
-    _put_verified(
-        memory, "selected_stamp", chosen,
-        durability="durable", channel="dom_text", step=step,
-        exact_text=next((ln.strip() for ln in combined.splitlines() if chosen in ln), chosen),
-    )
+        chosen = (in_status or [""])[-1]
+    if not chosen:
+        return
+
+    if chosen in candidates and not dom_unlock:
+        # Thăng cấp nhờ bằng chứng hành động: kênh `action_result` (hạ tầng không soát ngược kênh này).
+        _put_verified(
+            memory, "selected_stamp", chosen,
+            durability="durable", channel="action_result", step=step,
+        )
+    else:
+        _put_verified(
+            memory, "selected_stamp", chosen,
+            durability="durable", channel="dom_text", step=step,
+            exact_text=next((ln.strip() for ln in combined.splitlines() if chosen in ln), chosen),
+        )
     # Khóa phẳng tiện tra cứu cho khung chạy (bảo toàn nếu trùng giá trị đang có).
     memory["selected_stamp"] = chosen
     _drop_unverified_value(memory, chosen)
