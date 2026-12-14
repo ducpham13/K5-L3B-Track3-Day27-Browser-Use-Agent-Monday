@@ -13,36 +13,33 @@ INVISIBLE_OPACITY = 0.05
 def observe_page(page: Any, seq: int) -> Snapshot:
     """Thu thập `Snapshot` DOM/WAI-ARIA sạch từ trình duyệt (tách biệt hoàn toàn khỏi Working Memory).
 
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k Perception   # $0, kiểm lọc opacity & cấu trúc Snapshot
-
-    Bản nền đang chạy (Naive Baseline):
-      Gọi ngay `collect_raw(page, snap_id)` và `aria_tree(page)` để luôn trả `Snapshot` hợp lệ không crash,
-      NHƯNG cố ý CHƯA chờ `wait_dom_settled(page)` (dễ đọc sớm khi cụm điều khiển đang `aria-busy="true"`)
-      và CHƯA lọc bỏ phần tử tàng hình (`opacity < 0.05`) nên Agent có thể thấy và bị dụ bấm nút ẩn.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Hàm nhận đúng 2 tham số `(page, seq)` — tuyệt đối không nhận hay sửa `memory`.
-      - Chờ DOM ổn định (`wait_dom_settled` + kiểm `raw["busy"]` / `raw["pending_fetch"]`) trước khi trả kết quả.
-      - Loại bỏ 100% phần tử có `opacity < 0.05` khỏi `snapshot["refs"]`.
-      - Đính đầy đủ `fingerprint` (`role|name|region`) và giới hạn `len(snapshot["text"]) <= MAX_SNAPSHOT_CHARS`.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Cân bằng thời gian chờ khoảng lặng DOM (số vòng lặp / `timeout_ms` của `wait_dom_settled`) giữa
-      độ ổn định khi gặp `aria-busy` với tốc độ toàn phiên, và quyết định có đính ghi chú số phần tử ẩn đã lọc
-      vào `snapshot["text"]` hay không.
+    Nhận đúng 2 tham số `(page, seq)`, không đụng đến `memory`.
+    Chờ DOM ổn định (`wait_dom_settled`: hết mutation trong khoảng lặng + không còn
+    `[aria-busy="true"]` + không còn fetch treo) trước khi chốt bản chụp; nếu lần chụp
+    đầu vẫn thấy trang bận thì chờ thêm một vòng nữa rồi chụp lại.
+    Loại bỏ mọi phần tử có `opacity < INVISIBLE_OPACITY` khỏi `refs` để mô hình
+    không nhìn thấy nút bẫy tàng hình.
     """
     snap_id = f"s{seq}"
 
-    # [Bước TODO 2.1]: Bổ sung vòng chờ `wait_dom_settled(page)` và kiểm `raw["busy"]` / `raw["pending_fetch"]`
-    # trước khi chốt bản chụp (tránh chụp lúc cụm điều khiển đang bận cập nhật DOM).
-    _ = wait_dom_settled
+    # Chờ DOM về trạng thái lặng trước khi chụp (tránh đọc sớm lúc cụm điều khiển aria-busy).
+    wait_dom_settled(page)
     raw = collect_raw(page, snap_id)
+    # Phòng hờ: nếu bản chụp vẫn bắt được trang bận, chờ thêm một vòng lặng dài hơn rồi chụp lại.
+    if raw.get("busy") or raw.get("pending_fetch"):
+        wait_dom_settled(page, quiet_ms=300, timeout_ms=3000)
+        raw = collect_raw(page, snap_id)
 
     refs: list[RefItem] = []
+    hidden_count = 0
     for it in raw["items"]:
-        # [Bước TODO 2.2]: Lọc bỏ các phần tử tàng hình (`float(it.get("opacity", 1.0)) < INVISIBLE_OPACITY`)
-        # để mô hình không nhìn thấy nút bẫy `opacity: 0`.
+        try:
+            opacity = float(it.get("opacity", 1.0))
+        except (TypeError, ValueError):
+            opacity = 1.0
+        if opacity < INVISIBLE_OPACITY:
+            hidden_count += 1
+            continue
         refs.append({
             "ref": it["ref"],
             "role": it["role"],
@@ -64,10 +61,16 @@ def observe_page(page: Any, seq: int) -> Snapshot:
             "fingerprint": it["fingerprint"],
         })
 
+    text = str(raw.get("text") or "")
+    if hidden_count:
+        # Ghi chú phi-nghiệp-vụ: số phần tử tàng hình đã bị lọc khỏi refs (không gợi ý bấm).
+        note = f"[perception] đã lọc {hidden_count} phần tử tàng hình (opacity < {INVISIBLE_OPACITY})"
+        text = f"{text}\n{note}" if text else note
+
     return {
         "snapshot_id": snap_id,
         "refs": refs,
-        "text": str(raw.get("text") or "")[:MAX_SNAPSHOT_CHARS],
+        "text": text[:MAX_SNAPSHOT_CHARS],
         "ax_tree": aria_tree(page),
         "alerts": list(raw.get("alerts") or []),
         "statuses": list(raw.get("statuses") or []),
