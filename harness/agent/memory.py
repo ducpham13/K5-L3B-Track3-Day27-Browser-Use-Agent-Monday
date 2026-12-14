@@ -198,6 +198,8 @@ def _handle_stamp_evidence(
     snapshot: Snapshot,
     memory: dict[str, Any],
     step: int,
+    *,
+    room_changed: bool = False,
 ) -> None:
     """Nhóm A: mã tem `LC-xx` chỉ được thăng cấp thành dữ kiện bền khi có bằng chứng đã mở khóa đồng."""
     text = str(snapshot.get("text") or "")
@@ -221,7 +223,7 @@ def _handle_stamp_evidence(
         and (bool(_LOCKBOX_RE.search(folded)) or bool(carrying))
     )
     action_unlock = _unlock_action_evidence(memory)
-    unlocked = (dom_unlock or action_unlock) and not _STILL_LOCKED_RE.search(folded)
+    unlocked = (dom_unlock or action_unlock or room_changed) and not _STILL_LOCKED_RE.search(folded)
 
     # Đã có tem đã xác thực: chỉ thay khi trang xác nhận đang cầm MỘT ấn bản khác.
     # Các mã `LC-xx` khác xuất hiện sau này (dropdown chọn tem, sổ giao dịch) là dữ kiện
@@ -325,7 +327,7 @@ def update_memory(
     events = _read_page_events(memory, ctx)
 
     _extract_durable_facts(snapshot, memory, step)
-    _handle_stamp_evidence(snapshot, memory, step)
+    _handle_stamp_evidence(snapshot, memory, step, room_changed=events["room_changed"])
     _demote_form_state(snapshot, memory, events)
 
     # Giữ tương thích: các biến này dùng cho mở rộng sau (nén ngữ cảnh / suy luận ở agent_loop).
