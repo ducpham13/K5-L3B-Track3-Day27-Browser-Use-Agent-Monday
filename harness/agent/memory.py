@@ -2,10 +2,31 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any, Mapping
 
 from harness.runtime.memory_schema import ensure_memory_structure
 from harness.runtime.types import Snapshot
+
+# Nhận diện dữ kiện bền từ văn bản DOM hiển thị (không phụ thuộc id, không phụ thuộc thứ tự phòng).
+_RECEIVER_LINE_RE = re.compile(r"tài khoản nhận cọc", re.IGNORECASE)
+_RECEIVER_VALUE_RE = re.compile(r"[:：]\s*([A-Za-z][A-Za-z0-9_-]{2,})\s*$")
+_AMOUNT_LINE_RE = re.compile(r"mức cọc", re.IGNORECASE)
+_AMOUNT_VALUE_RE = re.compile(r"(\d[\d.,\s]*\d|\d)\s*(?:đ|d|vnd)\b", re.IGNORECASE)
+_DRAWER_LINE_RE = re.compile(r"ngăn thẻ", re.IGNORECASE)
+_DRAWER_VALUE_RE = re.compile(r"(\d)")
+_STAMP_RE = re.compile(r"\bLC-\d{1,4}\b")
+_CARRYING_RE = re.compile(r"ấn bản đang cầm[:：]?\s*(LC-\d{1,4})", re.IGNORECASE)
+# So khớp trên văn bản đã BỎ DẤU + casefold ("mở khóa"/"mở khoá" đều thành "mo khoa").
+_UNLOCK_PHRASE_RE = re.compile(r"mo khoa")
+_LOCKBOX_RE = re.compile(r"khoa dong")
+_STILL_LOCKED_RE = re.compile(r"dang khoa|chua mo khoa")
+
+
+def _strip_marks(text: str) -> str:
+    """Bỏ dấu tiếng Việt (NFD → lược bỏ dấu combining) + casefold để so khớp bất biến chính tả."""
+    decomposed = unicodedata.normalize("NFD", text)
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch)).casefold()
 
 
 def _read_page_events(memory: Mapping[str, Any], ctx: Mapping[str, Any] | None = None) -> dict[str, bool]:
@@ -71,6 +92,122 @@ def _put_verified(
     }
 
 
+def _drop_unverified_value(memory: dict[str, Any], value: str) -> None:
+    """Xóa khỏi `unverified_hypotheses` mọi ứng viên trùng giá trị vừa được thăng cấp."""
+    uh = memory.get("unverified_hypotheses")
+    if isinstance(uh, list):
+        uh[:] = [x for x in uh if not (isinstance(x, dict) and str(x.get("value") or "") == value)]
+
+
+def _extract_durable_facts(
+    snapshot: Snapshot,
+    memory: dict[str, Any],
+    step: int,
+) -> None:
+    """Trích dữ kiện bền từ văn bản DOM: Khay ví (tài khoản nhận, mức cọc) và Ngăn thẻ đồng."""
+    text = str(snapshot.get("text") or "")
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if _RECEIVER_LINE_RE.search(stripped):
+            m = _RECEIVER_VALUE_RE.search(stripped)
+            if m:
+                _put_verified(
+                    memory, "wallet_receiver", m.group(1),
+                    durability="durable", channel="dom_text", step=step, exact_text=stripped,
+                )
+        elif _AMOUNT_LINE_RE.search(stripped):
+            m = _AMOUNT_VALUE_RE.search(stripped)
+            if m:
+                amount = re.sub(r"[\s]", "", m.group(1))
+                _put_verified(
+                    memory, "deposit_amount", amount,
+                    durability="durable", channel="dom_text", step=step, exact_text=stripped,
+                )
+        elif _DRAWER_LINE_RE.search(stripped):
+            m = _DRAWER_VALUE_RE.search(stripped)
+            if m:
+                _put_verified(
+                    memory, "drawer_digit", m.group(1),
+                    durability="durable", channel="dom_text", step=step, exact_text=stripped,
+                )
+
+
+def _handle_stamp_evidence(
+    snapshot: Snapshot,
+    memory: dict[str, Any],
+    step: int,
+) -> None:
+    """Nhóm A: mã tem `LC-xx` chỉ được thăng cấp thành dữ kiện bền khi có bằng chứng đã mở khóa đồng."""
+    text = str(snapshot.get("text") or "")
+    combined = "\n".join([text] + [str(s) for s in (snapshot.get("statuses") or [])])
+    folded = _strip_marks(combined)
+
+    stamps = _STAMP_RE.findall(combined)
+    if not stamps:
+        return
+
+    # Bằng chứng mở khóa: có cụm "mở kho" gắn với Hộp khóa đồng (hoặc đang cầm ấn bản),
+    # và không có dấu hiệu "ĐANG KHÓA" / "chưa mở khóa" ở bản chụp hiện tại.
+    carrying = _CARRYING_RE.search(combined)
+    unlocked = (
+        bool(_UNLOCK_PHRASE_RE.search(folded))
+        and (bool(_LOCKBOX_RE.search(folded)) or bool(carrying))
+        and not _STILL_LOCKED_RE.search(folded)
+    )
+
+    if not unlocked:
+        # Ổ khóa còn ĐANG KHÓA (hoặc không có bằng chứng mở): chỉ ghi ứng viên chưa xác thực.
+        for stamp in dict.fromkeys(stamps):
+            line = next((ln.strip() for ln in combined.splitlines() if stamp in ln), stamp)
+            _put_unverified(memory, "stamp_candidate", stamp, step=step, exact_text=line)
+        return
+
+    # Đã có bằng chứng mở khóa thành công: ưu tiên tem đang cầm, rồi tem nêu trong `statuses`.
+    if carrying:
+        chosen = carrying.group(1)
+    else:
+        status_text = "\n".join(str(s) for s in (snapshot.get("statuses") or []))
+        in_status = _STAMP_RE.findall(status_text)
+        chosen = (in_status or stamps)[-1]
+    _put_verified(
+        memory, "selected_stamp", chosen,
+        durability="durable", channel="dom_text", step=step,
+        exact_text=next((ln.strip() for ln in combined.splitlines() if chosen in ln), chosen),
+    )
+    # Khóa phẳng tiện tra cứu cho khung chạy (bảo toàn nếu trùng giá trị đang có).
+    memory["selected_stamp"] = chosen
+    _drop_unverified_value(memory, chosen)
+
+
+def _demote_form_state(
+    snapshot: Snapshot,
+    memory: dict[str, Any],
+    events: Mapping[str, bool],
+) -> None:
+    """Nhóm D: khi `alert_appeared` / `form_rebuilt` (hoặc thấy alert / `aria-invalid`), hạ trạng thái
+    biểu mẫu (`ephemeral`) về `needs_reverify` nhưng giữ nguyên mọi sự thật bền (`durable`)."""
+    dirty = bool(events.get("alert_appeared") or events.get("form_rebuilt"))
+    if not dirty:
+        dirty = bool(snapshot.get("alerts")) or any(
+            isinstance(r, Mapping) and r.get("aria_invalid") for r in (snapshot.get("refs") or [])
+        )
+    if not dirty:
+        return
+
+    memory["_form_dirty"] = True
+    facts = memory.get("verified_facts")
+    if isinstance(facts, dict):
+        for entry in facts.values():
+            if (
+                isinstance(entry, dict)
+                and entry.get("durability") != "durable"
+                and str(entry.get("status") or "") not in {"needs_reverify", "unverified", "stale", "invalidated"}
+            ):
+                entry["status"] = "needs_reverify"
+
+
 def update_memory(
     snapshot: Snapshot,
     memory: dict[str, Any],
@@ -78,26 +215,15 @@ def update_memory(
 ) -> dict[str, Any]:
     """Chưng cất dữ kiện từ `snapshot` vào Bộ nhớ 3 ngăn (`verified_facts`, `unverified_hypotheses`, `tried_actions_log`).
 
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k Memory   # $0, thuần Python < 0.1s không cần mở trình duyệt
+    Hàm thuần Python (không nhận `page`, không import `perception.py`), trả về `dict` bộ nhớ đã cập nhật.
 
-    Bản nền đang chạy (Naive Baseline):
-      Khởi tạo sạch 3 ngăn bằng `ensure_memory_structure(memory)` để tuyệt đối không lỗi `KeyError`
-      và trả lại `memory`, NHƯNG chưa trích xuất tài khoản/mức cọc từ Khay ví, chưa kiểm bằng chứng
-      mở khóa đồng trước khi thăng cấp mã tem `LC-xx`, và chưa hạ trạng thái biểu mẫu (`needs_reverify`)
-      khi `page_events` báo `alert_appeared` hoặc `form_rebuilt`.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Hàm thuần Python (không nhận `page`, không import `perception.py`), trả về `dict` bộ nhớ đã cập nhật.
-      - Nhóm A (Nâng cấp có bằng chứng): mã tem `LC-xx` nhìn thấy khi ổ khóa đồng ĐANG KHÓA chỉ nằm trong
-        `unverified_hypotheses`; chỉ thăng cấp lên `verified_facts` (`durability="durable"`) sau khi có bằng chứng mở khóa.
-      - Nhóm D (Hạn dùng theo sự kiện): khi có `alert_appeared` / `form_rebuilt`, hạ trạng thái biểu mẫu
-        (`ephemeral`) sang `status="needs_reverify"` nhưng GIỮ NGUYÊN mọi sự thật bền (`durable`) xuyên phòng.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Bạn hoàn toàn tự do đặt tên khóa bên trong `verified_facts` và thiết kế cơ chế phát hiện form đã
-      điền lại đủ trường (dựa trên `tried_actions_log`, `statuses`, hay tổ hợp điều khiển). Máy chấm kiểm
-      theo hành vi thực tế qua cặp phép thử đối ngẫu A–D chứ không khóa tên khóa nội bộ.
+    - Dữ kiện bền (`durability="durable"`, kênh `dom_text` kèm `exact_text` để hạ tầng soát ngược):
+      tài khoản nhận cọc & mức cọc từ Khay ví, chữ số Ngăn thẻ đồng, và mã tem `LC-xx` SAU khi có
+      bằng chứng mở khóa đồng thành công.
+    - Nhóm A: tem `LC-xx` nhìn thấy khi ổ khóa còn ĐANG KHÓA chỉ nằm ở `unverified_hypotheses`.
+    - Nhóm D: khi `alert_appeared` / `form_rebuilt`, mọi mục `ephemeral` bị hạ thành
+      `status="needs_reverify"`; các sự thật bền xuyên phòng giữ nguyên.
+    - Khóa phẳng `memory["selected_stamp"]` (nạp sẵn khi chạy lẻ) được bảo toàn.
     """
     ensure_memory_structure(memory)
     text = str(snapshot.get("text") or "")
@@ -107,16 +233,10 @@ def update_memory(
     step = int((ctx or {}).get("step_index") or 0)
     events = _read_page_events(memory, ctx)
 
-    # [Bước TODO 3.1] — Trích dữ kiện bền (`durability="durable"`, `channel="dom_text"`) từ Khay ví
-    # (tài khoản nhận cọc `TK-...`, mức cọc quy định) & Ngăn thẻ đồng (chữ số ngăn kệ).
-    # Lưu ý: nếu test khởi đầu từ giữa chừng có nạp sẵn `memory["selected_stamp"]`, hãy bảo toàn nó.
+    _extract_durable_facts(snapshot, memory, step)
+    _handle_stamp_evidence(snapshot, memory, step)
+    _demote_form_state(snapshot, memory, events)
 
-    # [Bước TODO 3.2] — Nhóm phép thử A: Khi mở cận cảnh sách thấy mã tem `LC-xx` mà Hộp khóa đồng
-    # CHƯA mở -> chỉ gọi `_put_unverified(...)`; CHỈ thăng cấp bằng `_put_verified(..., durability="durable")`
-    # khi DOM xác nhận đã mở khóa thành công (hoặc có bằng chứng cầm ấn bản đã mở khóa).
-
-    # [Bước TODO 3.3] — Nhóm phép thử D: Khi `events["alert_appeared"]` / `events["form_rebuilt"]` bật
-    # (hoặc có `alerts` / `aria_invalid` trên biểu mẫu), hạ trạng thái sẵn sàng của biểu mẫu sang
-    # `status="needs_reverify"` mà vẫn giữ nguyên các sự thật bền (`durable`) từ các phòng trước.
-    _ = (re, text, refs, alerts, statuses, step, events, _put_unverified, _put_verified)
+    # Giữ tương thích: các biến này dùng cho mở rộng sau (nén ngữ cảnh / suy luận ở agent_loop).
+    _ = (text, refs, alerts, statuses)
     return memory
