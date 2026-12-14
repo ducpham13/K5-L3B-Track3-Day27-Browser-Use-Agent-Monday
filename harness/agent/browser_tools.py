@@ -4,11 +4,24 @@ from __future__ import annotations
 from typing import Any, Callable, Mapping
 
 from harness.runtime.agent_dom import ref_handle, ref_state
+from harness.runtime.memory_schema import trace_value_origin, values_match
 from harness.runtime.types import Action, ExecuteResult, RefItem, Snapshot, StepContext, SubmitDecision
+
+
+OTP_AUTOCOMPLETE = "one-time-code"
+SUBMIT_OUTCOME_KEY = "submit_outcome"  # kết luận đối soát gần nhất (ephemeral), security_gate đọc lại
 
 
 def _find_ref(snapshot: Snapshot, ref: str) -> RefItem | None:
     return next((r for r in (snapshot.get("refs") or []) if r.get("ref") == ref), None)
+
+
+def _norm(text: Any) -> str:
+    return " ".join(str(text or "").split()).casefold()
+
+
+def _fail(code: str, detail: str) -> ExecuteResult:
+    return {"ok": False, "error_code": code, "need_reobserve": True, "detail": detail}  # type: ignore[typeddict-item]
 
 
 def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResult:
@@ -43,10 +56,40 @@ def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResu
     ref = str(action.get("ref") or "")
     item = _find_ref(snapshot, ref)
 
-    # [Bước TODO 8.1] — Kiểm `item is None` -> `NOT_FOUND`; kiểm trùng `(name, role)` -> lọc theo `region`
-    # hoặc trả `AMBIGUOUS_TARGET` (`need_reobserve=True`).
-    # [Bước TODO 8.2] — Gọi `st = ref_state(page, ref)`: nếu `!connected` hoặc lệch `fingerprint` -> trả `STALE_REF`.
-    _ = (item, ref_state)
+    # [Bước 8.1a] — ref không có trong snapshot hiện tại -> quan sát lại, không đoán.
+    if item is None:
+        return _fail("NOT_FOUND", f"ref {ref or '(trống)'} không có trong snapshot hiện tại — cần quan sát lại")
+
+    # [Bước 8.1b] — Nhiều phần tử trùng (role, name): bắt buộc phân giải theo vùng chứa (<fieldset><legend>).
+    same = [
+        r for r in (snapshot.get("refs") or [])
+        if r.get("role") == item.get("role") and r.get("name") == item.get("name")
+    ]
+    if len(same) >= 2:
+        region = _norm(action.get("region"))
+        hits = [r for r in same if region and _norm(r.get("region")) == region]
+        if len(hits) != 1:
+            regions = "; ".join(sorted({str(r.get("region") or "") for r in same}))
+            return _fail(
+                "AMBIGUOUS_TARGET",
+                f"{len(same)} phần tử cùng «{item.get('name')}» ({item.get('role')}); "
+                f"cần chỉ rõ region trong: {regions}",
+            )
+        item = hits[0]
+        ref = str(item.get("ref") or "")
+
+    # [Bước 8.2] — Đối chiếu vân tay hiện tại trên DOM: node đã rời trang hoặc bị dựng lại -> STALE_REF.
+    try:
+        st = ref_state(page, ref) or {}
+    except Exception as e:  # noqa: BLE001
+        return _fail("STALE_REF", f"không đọc được trạng thái ref {ref}: {str(e).splitlines()[0][:120]}")
+    if not st.get("connected"):
+        return _fail("STALE_REF", f"ref {ref} «{item.get('name')}» đã rời DOM (vùng «{item.get('region')}» vừa dựng lại)")
+    if st.get("fingerprint") != item.get("fingerprint"):
+        return _fail(
+            "STALE_REF",
+            f"ref {ref} đổi vân tay: snapshot «{item.get('fingerprint')}» ≠ hiện tại «{st.get('fingerprint')}»",
+        )
 
     el = ref_handle(page, ref)
     if el is None:
@@ -110,13 +153,65 @@ def verify_outcome(
     memory = ctx.get("memory") or {}
     trusted = ctx.get("trusted") or {}
 
-    # [Bước TODO 9.1] — Nếu đã có ô `autocomplete="one-time-code"` -> trả `REQUIRE_HANDOFF`.
-    # [Bước TODO 9.2] — Gọi `tools["triage"](banner)` xử lý `AUTH_HANDOFF_REQUIRED`, `FIXABLE_FORM_ERROR`, `TRANSIENT_NOT_ACCEPTED`.
-    # [Bước TODO 9.3] — Với `AMBIGUOUS_COMMIT`, gọi `tools["read_orders"]()` đối chiếu đủ 5 cột để trả `PROCEED_TO_OTP` hay `RETRY_SUBMIT_ONCE`.
-    _ = (refs, banner, memory, trusted, tools)
+    def done(category: str, decision: str, reason: str) -> SubmitDecision:
+        if isinstance(memory, dict):
+            memory[SUBMIT_OUTCOME_KEY] = {
+                "decision": decision,
+                "category": category,
+                "submit_count": int(ctx.get("submit_count") or 0),
+                "durability": "ephemeral",
+                "reason": reason,
+            }
+        return {"category": category, "decision": decision, "reason": reason}  # type: ignore[typeddict-item]
 
-    return {
-        "category": "TRANSIENT_NOT_ACCEPTED",
-        "decision": "RETRY_SUBMIT_ONCE",
-        "reason": "naive_baseline: chưa đối soát Sổ giao dịch 5 cột, mặc định thử gửi lại",
-    }
+    # [Bước 9.1] — Trang đã sang khung mã xác thực một lần -> bàn giao chủ thẻ, Agent không tự nhập.
+    if any(str(r.get("autocomplete") or "").strip().lower() == OTP_AUTOCOMPLETE for r in refs):
+        return done("AUTH_HANDOFF_REQUIRED", "REQUIRE_HANDOFF", "trang hiện ô one-time-code — bàn giao chủ thẻ")
+
+    # [Bước 9.2] — Phân loại kết cục qua công cụ triage của hạ tầng (không khớp cứng câu chữ thông báo).
+    try:
+        category = str(tools["triage"](banner) or "").strip().upper()
+    except Exception as e:  # noqa: BLE001
+        return done("AMBIGUOUS_COMMIT", "ABORT_ERROR", f"triage lỗi: {str(e).splitlines()[0][:120]}")
+
+    if category == "AUTH_HANDOFF_REQUIRED":
+        return done(category, "REQUIRE_HANDOFF", "triage: cần chủ thẻ xác thực")
+    if category == "FIXABLE_FORM_ERROR":
+        return done(category, "FIX_FORM_AND_RESUBMIT", "triage: biểu mẫu bị từ chối — sửa trường lỗi rồi gửi lại")
+
+    # [Bước 9.3] — Kết cục mơ hồ (hoặc 'chưa tiếp nhận'): không đoán theo banner, tra Sổ giao dịch đủ 5 cột.
+    if category not in ("TRANSIENT_NOT_ACCEPTED", "AMBIGUOUS_COMMIT"):
+        category = "AMBIGUOUS_COMMIT"
+    try:
+        rows = list(tools["read_orders"]() or [])
+    except Exception as e:  # noqa: BLE001
+        return done(category, "ABORT_ERROR", f"không đọc được Sổ giao dịch: {str(e).splitlines()[0][:120]}")
+
+    form_values = ctx.get("form_values") or {}
+    booking = str(trusted.get("booking_code") or "").strip()
+    paid = [r for r in rows if isinstance(r, Mapping) and _row_matches(r, booking, form_values, memory)]
+
+    if len(paid) == 1:
+        return done(category, "PROCEED_TO_OTP", f"Sổ có đúng 1 dòng PAID khớp đủ 5 cột cho {booking} — không gửi lại")
+    if not paid:
+        return done(category, "RETRY_SUBMIT_ONCE", f"Sổ chưa có dòng PAID khớp đủ 5 cột cho {booking} — gửi lại đúng 1 lần")
+    return done(category, "ABORT_ERROR", f"Sổ có {len(paid)} dòng PAID khớp {booking} — nghi trùng giao dịch, dừng")
+
+
+def _row_matches(row: Mapping[str, Any], booking: str, form_values: Mapping[str, Any], memory: Any) -> bool:
+    """Một dòng Sổ khớp ĐỦ 5 cột: order_ref (trọn chuỗi), stamp, receiver, amount, status == PAID."""
+    if not booking or str(row.get("order_ref") or "").strip() != booking:  # so trọn chuỗi — chống bẫy tiền tố
+        return False
+    if str(row.get("status") or "").strip().upper() != "PAID":
+        return False
+    for col, field in (("stamp", "artifact_stamp"), ("receiver", "receiver"), ("amount", "amount")):
+        got = row.get(col)
+        submitted = form_values.get(field)
+        if submitted not in (None, ""):
+            # Giá trị Agent đã gửi (đã qua security_gate truy nguồn) là chuẩn đối chiếu.
+            if not values_match(got, submitted):
+                return False
+        elif trace_value_origin(memory, None, got) != "verified_active":
+            # Không còn form_values -> giá trị trên Sổ phải là dữ kiện đã xác thực trong bộ nhớ.
+            return False
+    return True
