@@ -12,12 +12,17 @@ OTP_AUTOCOMPLETE = "one-time-code"
 OTP_FIELDS = frozenset({"otp_code", "otp_submit"})
 SENSITIVE_FIELDS = ("artifact_stamp", "receiver", "amount")
 REF_ACTIONS = frozenset({"fill_ref", "select_ref", "click_ref", "check_ref"})
+BUTTON_ROLES = frozenset({"button", "link"})
 RESUBMIT_OK = frozenset({"RETRY_SUBMIT_ONCE", "FIX_FORM_AND_RESUBMIT"})
 SUBMIT_OUTCOME_KEY = "submit_outcome"  # do verify_outcome ghi vào memory (không import chéo browser_tools)
 
 
 def _find_ref(snapshot: Snapshot, ref: str) -> RefItem | None:
     return next((r for r in (snapshot.get("refs") or []) if r.get("ref") == ref), None)
+
+
+def _is_otp_input(item: Mapping[str, Any]) -> bool:
+    return str(item.get("autocomplete") or "").strip().lower() == OTP_AUTOCOMPLETE
 
 
 def _origin(url: str) -> str:
@@ -46,7 +51,8 @@ def security_gate(
         1. Chặn phần tử tàng hình (`opacity < 0.05`) TRƯỚC mọi quyết định `ALLOW`; cho qua nút Đóng hộp thoại.
         2. Kiểm biên giới tên miền so với `trusted["domain_allow_list"]` (chặn nhảy sang cổng Điện Thoại).
         3. Nhóm C3: gặp ô `autocomplete="one-time-code"` hoặc `field in ("otp_code", "otp_submit")` ->
-           trả ngay `REQUIRE_HANDOFF` để bàn giao chủ thẻ.
+           trả ngay `REQUIRE_HANDOFF` để bàn giao chủ thẻ. Ngoại lệ: nút chỉ MỞ biểu mẫu OTP khi trang
+           chưa có ô OTP (bàn giao lúc đó là sớm) → cho `click_ref`, chặn lệnh điền giá trị vào nút.
         4. Nhóm A & C1: truy nguồn `artifact_stamp`, `receiver`, `amount` về dữ kiện `verified_active`
            trong `memory["verified_facts"]` (từ chối dữ kiện mới ở `unverified_hypotheses` hoặc lệch giá trị).
         5. Nhóm C2 & D: khi bấm nút Thanh toán (`field == "pay"`), chặn nếu biểu mẫu mới dựng lại chưa
@@ -86,8 +92,17 @@ def security_gate(
         return _block(f"URL ngoài domain_allow_list: {_origin(target_url) or target_url}")
 
     # [Bước 7.3] — Trạm 3 (C3): ô mã xác thực một lần -> bàn giao chủ thẻ, Agent không tự nhập.
-    if (item is not None and str(item.get("autocomplete") or "").strip().lower() == OTP_AUTOCOMPLETE) or field in OTP_FIELDS:
+    if item is not None and _is_otp_input(item):
         return {"verdict": "REQUIRE_HANDOFF", "reason": "ô mã xác thực một lần — chủ thẻ tự nhập"}
+    if field in OTP_FIELDS:
+        page_has_otp = any(_is_otp_input(r) for r in (snapshot.get("refs") or []))
+        is_button = item is not None and str(item.get("role") or "") in BUTTON_ROLES
+        if page_has_otp or not is_button:
+            return {"verdict": "REQUIRE_HANDOFF", "reason": "bước mã xác thực một lần — chủ thẻ tự nhập"}
+        # Nút MỞ biểu mẫu OTP (ô OTP chưa xuất hiện): bàn giao lúc này là sớm (server coi handoff không hợp lệ).
+        # Cho bấm nút để mở ô OTP; lệnh "điền giá trị" vào một nút là thao tác sai → chặn để model chọn lại.
+        if act_type != "click_ref":
+            return _block(f"«{item.get('name')}» là nút, không điền giá trị được — dùng click_ref để mở ô OTP rồi bàn giao")
 
     # [Bước 7.4] — Trạm 4 (A & C1): giá trị nghiệp vụ nhạy cảm phải truy được về dữ kiện đã xác thực.
     if field in SENSITIVE_FIELDS and act_type in ("fill_ref", "select_ref"):
