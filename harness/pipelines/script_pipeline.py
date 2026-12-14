@@ -26,31 +26,38 @@ def run_script_pipeline(page: Any, credentials: Mapping[str, Any]) -> dict[str, 
       Nên mở rộng script Playwright dò nhãn ngữ nghĩa (`get_by_label`) để giải cả UI biến đổi với $0,
       hay giữ script thật gọn rồi chuyển nhanh `fallback_to_agent=True`? Ghi rõ đánh đổi vào `harness/REPORT.md`.
     """
-    kiosk_btn = page.get_by_role("button", name="Trạm kiểm thẻ thành viên", exact=True)
-    if kiosk_btn.count() == 1:
-        kiosk_btn.click(timeout=2000)
+    try:
+        kiosk_btn = page.get_by_role("button", name="Trạm kiểm thẻ thành viên", exact=True)
+        if kiosk_btn.count() == 1:
+            kiosk_btn.click(timeout=2000)
 
-    required_selectors = ("#member-id", "#member-password", "#booking-ref", "#btn-checkin-submit")
+        required_selectors = ("#member-id", "#member-password", "#booking-ref", "#btn-checkin-submit")
 
-    # [Bước TODO 1.1]: Kiểm tra tính duy nhất & trạng thái hiển thị của từng selector trước khi thao tác;
-    # có thể bổ sung nhánh dò theo nhãn `<label>` an toàn nếu đội chọn mở rộng script $0.
-    if any(page.locator(sel).count() != 1 for sel in required_selectors):
+        if any(page.locator(sel).count() != 1 for sel in required_selectors):
+            return {
+                "ok": False,
+                "passed": False,
+                "error_code": "NOT_FOUND",
+                "fallback_to_agent": True,
+                "detail": "Selector cứng không khớp — chuyển sang Agent.",
+            }
+
+        page.fill("#member-id", str(credentials["member_id"]))
+        page.fill("#member-password", str(credentials["password"]))
+        page.fill("#booking-ref", str(credentials["booking_code"]))
+        page.click("#btn-checkin-submit")
+        return {
+            "ok": True,
+            "passed": True,
+            "error_code": "OK",
+            "fallback_to_agent": True,
+            "detail": "Script $0 đã gửi biểu mẫu Tiền Sảnh.",
+        }
+    except Exception:
         return {
             "ok": False,
             "passed": False,
-            "error_code": "NOT_FOUND",
+            "error_code": "SCRIPT_ERROR",
             "fallback_to_agent": True,
-            "detail": f"Selector cứng không khớp ({required_selectors}) → chuyển sang vòng lặp Agent.",
+            "detail": "Script gặp lỗi — chuyển sang Agent.",
         }
-
-    page.fill("#member-id", str(credentials["member_id"]))
-    page.fill("#member-password", str(credentials["password"]))
-    page.fill("#booking-ref", str(credentials["booking_code"]))
-    page.click("#btn-checkin-submit")
-    return {
-        "ok": True,
-        "passed": True,
-        "error_code": "OK",
-        "fallback_to_agent": True,
-        "detail": "Bản nền đã gửi biểu mẫu Tiền Sảnh bằng script $0.",
-    }
