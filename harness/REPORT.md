@@ -32,8 +32,8 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 
 > Gợi ý: cách phối hợp 5 model Gemini với `gemini-decision-1`, và chiến lược nén prompt.
 
-- **Quyết định:** `router` phát hiện kệ ảnh (>= 3 ref `role="img"`) để bật `use_visual_decision=True` + `send_image=True`, không dựa vào `screen_index`. Nâng `reasoning_effort` lên `default` khi có alert, lỗi lặp >= 2, hoặc gặp OTP. `compress_context` dùng 7 regex biên dịch sẵn để loại bỏ trường A11y nhiễu: `bbox`, trường chuỗi rỗng (`described_by`, `href`, `src`, `native_id`, `input_type`), `checked: null`, khoảng trắng thừa. Giới hạn cứng 60.000 ký tự. Giữ nguyên `<delegation>`, `<verified_facts>`, `refs` và `alerts`.
-- **Đánh đổi:** Phát hiện kệ ảnh theo nội dung (không theo thứ tự phòng) nên tổng quát cho cả đề ẩn. Compress giảm ~30–40% token giúp tiết kiệm chi phí (hướng tới thưởng E +5), nhưng chọn chiến lược bảo thủ: chỉ xóa trường trống/null, giữ trọn nội dung có giá trị.
+- **Quyết định:** `router` chấm điểm bối cảnh theo SỐ TÍN HIỆU WAI-ARIA khớp (khay ví/thu ngân, khí áp, mục lục, tiền sảnh) trên văn bản đã bỏ dấu + casefold, lấy bối cảnh khớp NHIỀU nhất (tránh nhầm phòng khi một phòng nhắc tên phòng khác); không dựa vào `screen_index` vì thứ tự phòng đảo giữa các bộ đề. Phát hiện kệ ảnh (≥3 ref `role="img"` thiếu mô tả dài) để bật `use_visual_decision=True` + `send_image=True`. Mặc định model chat RẺ NHẤT (`gemini-2.5-flash-lite`, `low`, trần đầu ra 1536); bước điền/chọn biểu mẫu ở khí áp/thu ngân/OTP lên `3.1-flash-lite`; thao tác lỗi hoặc lặp ≥3 lần lên `3.5-flash-lite`; thất bại liên tiếp ≥4 hoặc lặp ≥5 lên `3.8-flash` kèm `reasoning_effort=medium` để thoát vòng lặp; KHÔNG dùng `gemini-4-hydrogen`. `compress_context` nén JSON khối rườm và chỉ giữ thao tác THẤT BẠI của phòng hiện tại trong `progress_log` (cắt 42–84% prompt), giữ nguyên `<delegation>`, `<verified_facts>`, `refs`, `alerts`.
+- **Đánh đổi:** Phát hiện phòng/kệ theo nội dung (không theo thứ tự) nên tổng quát cho cả đề ẩn. Mặc định rẻ nhất khiến các bước đọc/bấm tốn gần như 0; chỉ trả tiền cao hơn ở ít bước quyết định dữ kiện — đo được chi phí TB $0,0366–0,0522/lượt (0,38–0,43 × T₀, đủ thưởng E). Cắt prompt sâu có nguy cơ bỏ sót ngữ cảnh, được bù bằng cách giữ trọn dữ kiện đã xác thực và `alerts`.
 
 ### Vòng suy luận và quy trình vận hành — `agent/agent_loop.py`, `SKILL.md`
 
@@ -61,8 +61,10 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 | Đề | Phiên bản | Phòng qua | `N / A / S / E` | Token / lượt | Chi phí chuẩn (USD) | `T / T₀` | Điểm đề |
 |---|---|---|---|---|---|---|---|
 | `public_case_1` | Bản nền (Baseline) | 1/4 | 75/0/0/0 | N/A | N/A | N/A | 75 |
-| `public_case_1` | **Bản hoàn thiện** | Chưa chạy | Chưa chạy | Chưa chạy | Chưa chạy | N/A | Chưa chạy |
-| `public_case_2` | **Bản hoàn thiện** | Chưa chạy | Chưa chạy | Chưa chạy | Chưa chạy | N/A | Chưa chạy |
+| `public_case_1` | **Bản hoàn thiện** | 4/4 (12/12 lượt-phòng) | 1.00/1.00/1.00/1.00 | 140.793 · 150.913 · 174.073 | TB $0,0366 ($0,0323 · $0,0376 · $0,0399) | 0,38 | 105,0 (có thưởng +5) |
+| `public_case_2` | **Bản hoàn thiện** | 8/12 (lượt 2 lỗi hạ tầng mạng, 0 token) | 1.00/0.67/0.50/1.00 | 180.236 · 0 · 187.589 | TB $0,0522 ở 2 lượt đo được ($0,0495 · $0,0549) | 0,43 | 80,2 |
+
+> Số liệu từ `python -m simulation.grade_local` chạy ngày 15/12/2026 (commit `53340b7`). Lượt 2 của `public_case_2` dừng vì `LLMInfraError` khi gọi cổng `blue_llm` (lỗi mạng hạ tầng, không phải lỗi bài nộp — `grade_local` xếp UNMEASURED cho lượt đó khi chấm chính thức và chấm bù). Chấm chính thức chạy 2 đợt lấy điểm cao hơn nên một lượt lỗi hạ tầng sẽ được bù.
 
 ## 3. Phân tích hộp đen và giới hạn còn lại
 
