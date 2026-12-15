@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any, Callable, Mapping
 
 from harness.runtime.types import Snapshot, StepContext
@@ -64,6 +65,30 @@ def _locked_tool(action: Mapping[str, Any], route: Mapping[str, Any]) -> bool:
     return str(action.get("type") or "") == _VISION_ACTION and not route.get("use_visual_decision", False)
 
 
+def _loop_nudge(ctx: Mapping[str, Any]) -> str:
+    """Nhắc nhẹ khi 3 thao tác gần nhất lặp cùng một phần tử mà không có tiến triển.
+
+    Xoay bánh số (`Bánh số k: tăng`) là lặp HỢP LỆ (mỗi nấc một lần bấm) — không nhắc.
+    """
+    memory = ctx.get("memory") or {}
+    log = memory.get("tried_actions_log") if isinstance(memory, Mapping) else None
+    if not isinstance(log, list):
+        return ""
+    recent = [str(e.get("fingerprint") or "") for e in log[-3:] if isinstance(e, Mapping)]
+    if len(recent) < 3 or len(set(recent)) != 1 or not recent[0]:
+        return ""
+    decomposed = unicodedata.normalize("NFD", recent[0])
+    folded = "".join(ch for ch in decomposed if not unicodedata.combining(ch)).casefold()
+    if re.search(r"banh so", folded):
+        return ""
+    return (
+        "\n\n⚠ LƯU Ý CỦA HARNESS: 3 thao tác gần nhất đều lặp cùng một phần tử mà chưa có tiến triển. "
+        "Nếu thao tác này không còn hiệu quả, hãy chọn MỘT hành động khác trên trang "
+        "(mở/đóng cận cảnh khác, điền/select biểu mẫu, hoặc done nếu nhiệm vụ đã xong). "
+        "Trả về đúng MỘT đối tượng JSON."
+    )
+
+
 def run_agent_step(
     snapshot: Snapshot,
     route: Mapping[str, Any],
@@ -78,7 +103,7 @@ def run_agent_step(
       vẫn sai → trả `wait` (quan sát lại) thay vì để runtime đánh trượt phòng.
     """
     sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
-    user_text = str(ctx.get("compressed_prompt") or "")
+    user_text = str(ctx.get("compressed_prompt") or "") + _loop_nudge(ctx)
     send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
 
     resp = llm_tools["call_chat"](
