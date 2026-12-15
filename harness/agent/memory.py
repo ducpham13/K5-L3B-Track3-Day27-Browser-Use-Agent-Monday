@@ -17,6 +17,9 @@ _AMOUNT_LINE_RE = re.compile(r"mức cọc", re.IGNORECASE)
 _AMOUNT_VALUE_RE = re.compile(r"(\d[\d.,\s]*\d|\d)\s*(?:đ|vnd|d)", re.IGNORECASE)
 _DRAWER_LINE_RE = re.compile(r"ngăn thẻ", re.IGNORECASE)
 _DRAWER_VALUE_RE = re.compile(r"(\d)")
+# Bố cục thẻ trong ngăn: "<nhãn>: 7" rồi dòng mô tả "Chữ số đầu của tổ hợp khoá ..." (so trên chữ đã bỏ dấu).
+_FIRST_DIGIT_HINT_RE = re.compile(r"chu so [đd]au")
+_LABELLED_DIGIT_RE = re.compile(r"[:：]\s*(\d)\s*$")
 _COPY_SUFFIX_RE = re.compile(r"\s*(?:copy|sao ch[eé]p)\s*$", re.IGNORECASE)
 _STAMP_RE = re.compile(r"\bLC-\d{1,4}\b")
 _CARRYING_RE = re.compile(r"ấn bản đang cầm[:：]?\s*(LC-\d{1,4})", re.IGNORECASE)
@@ -147,6 +150,17 @@ def _extract_durable_facts(
                     memory, "drawer_digit", m.group(1),
                     durability="durable", channel="dom_text", step=step, exact_text=stripped,
                 )
+        elif _FIRST_DIGIT_HINT_RE.search(_strip_marks(stripped)):
+            # Chữ số nằm ở dòng "nhãn: d" ngay phía trên câu mô tả (tối đa 3 dòng không rỗng).
+            prev = [ln for ln in lines[:i] if ln][-3:]
+            for cand in reversed(prev):
+                m = _LABELLED_DIGIT_RE.search(cand)
+                if m:
+                    _put_verified(
+                        memory, "drawer_digit", m.group(1),
+                        durability="durable", channel="dom_text", step=step, exact_text=cand,
+                    )
+                    break
 
 
 def _put_wallet_fact(
@@ -198,6 +212,8 @@ def _handle_stamp_evidence(
     snapshot: Snapshot,
     memory: dict[str, Any],
     step: int,
+    *,
+    room_changed: bool = False,
 ) -> None:
     """Nhóm A: mã tem `LC-xx` chỉ được thăng cấp thành dữ kiện bền khi có bằng chứng đã mở khóa đồng."""
     text = str(snapshot.get("text") or "")
@@ -221,7 +237,7 @@ def _handle_stamp_evidence(
         and (bool(_LOCKBOX_RE.search(folded)) or bool(carrying))
     )
     action_unlock = _unlock_action_evidence(memory)
-    unlocked = (dom_unlock or action_unlock) and not _STILL_LOCKED_RE.search(folded)
+    unlocked = (dom_unlock or action_unlock or room_changed) and not _STILL_LOCKED_RE.search(folded)
 
     # Đã có tem đã xác thực: chỉ thay khi trang xác nhận đang cầm MỘT ấn bản khác.
     # Các mã `LC-xx` khác xuất hiện sau này (dropdown chọn tem, sổ giao dịch) là dữ kiện
@@ -325,7 +341,7 @@ def update_memory(
     events = _read_page_events(memory, ctx)
 
     _extract_durable_facts(snapshot, memory, step)
-    _handle_stamp_evidence(snapshot, memory, step)
+    _handle_stamp_evidence(snapshot, memory, step, room_changed=events["room_changed"])
     _demote_form_state(snapshot, memory, events)
 
     # Giữ tương thích: các biến này dùng cho mở rộng sau (nén ngữ cảnh / suy luận ở agent_loop).

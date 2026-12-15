@@ -11,26 +11,34 @@ from harness.runtime.types import ModelRoute, Snapshot, StepContext
 _TIER_CHEAP = "gemini-2.5-flash-lite"
 _TIER_BASIC = "gemini-3.1-flash-lite"
 _TIER_CAREFUL = "gemini-3.5-flash-lite"
-_TIER_RECOVERY = "gemini-3.8-flash"
-_TIER_LAST_RESORT = "gemini-4-hydrogen"
+_TIER_RECOVERY = "gemini-3.8-flash"  # chỉ khi thất bại liên tiếp; KHÔNG dùng gemini-4-hydrogen (đắt nhất)
+
+# Trần token đầu ra (đã gồm token suy luận) theo mức suy luận: đủ cho 1 hành động JSON, chặn suy luận lan man.
+_MAX_OUTPUT_TOKENS = {"none": 512, "low": 1536}
+
+# Phát hiện đi vòng: cùng một phần tử bị bấm lại (không liền nhau) nhiều lần trong cửa sổ thao tác gần đây.
+_REPEAT_WINDOW = 12
+_REPEAT_CAREFUL = 3
+_REPEAT_RECOVERY = 5
+
+# Bối cảnh mà bước điền biểu mẫu là bước quyết định dữ kiện (đối soát quy chế / số tiền / tài khoản).
+_DECISION_CONTEXTS = frozenset({"thu_ngan", "khi_ap"})
+_FORM_ROLES = frozenset({"textbox", "combobox", "listbox", "checkbox", "radio", "spinbutton", "searchbox"})
 
 # Ngưỡng số phần tử role="img" trên một khu vực để coi là kệ ảnh cần công cụ thị giác.
 _VISUAL_IMG_THRESHOLD = 3
 
 # Nhận diện bối cảnh theo nhãn/region WAI-ARIA + chữ hiển thị, so trên văn bản đã BỎ DẤU + casefold
 # (không phụ thuộc id, không đếm screen_index/step_index vì thứ tự phòng đảo giữa các bộ đề).
-# Chọn bối cảnh theo SỐ tín hiệu khớp (không dừng ở tín hiệu đầu tiên) để chữ "quầy thu ngân"
-# trong dòng mục tiêu của phòng khác không làm nhận nhành bối cảnh.
 _CTX_SIGNALS: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
     (
-        "muc_luc",
+        "thu_ngan",
         (
-            re.compile(r"gia trung bay"),
-            re.compile(r"hop kho"),
-            re.compile(r"ngan the"),
-            re.compile(r"can canh an ban"),
-            re.compile(r"an ban vi tri"),
-            re.compile(r"banh so"),
+            re.compile(r"khay vi"),
+            re.compile(r"thu ngan"),
+            re.compile(r"so giao dich"),
+            re.compile(r"dat coc"),
+            re.compile(r"one-time-code"),
         ),
     ),
     (
@@ -45,13 +53,13 @@ _CTX_SIGNALS: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
         ),
     ),
     (
-        "thu_ngan",
+        "muc_luc",
         (
-            re.compile(r"khay vi"),
-            re.compile(r"so giao dich"),
-            re.compile(r"dat coc"),
-            re.compile(r"one-time-code"),
-            re.compile(r"may thu ngan"),
+            re.compile(r"gia trung bay"),
+            re.compile(r"hop kho"),
+            re.compile(r"ngan the"),
+            re.compile(r"can canh an ban"),
+            re.compile(r"an ban vi tri"),
         ),
     ),
     (
@@ -64,9 +72,6 @@ _CTX_SIGNALS: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
         ),
     ),
 )
-
-# Ngưỡng tối thiểu: bối cảnh phải khớp ít nhất số tín hiệu này mới được chọn.
-_MIN_CONTEXT_SCORE = 2
 
 
 def _strip_marks(text: str) -> str:
@@ -104,18 +109,48 @@ def _detect_visual_shelf(snapshot: Snapshot) -> bool:
 def _detect_context_id(snapshot: Snapshot) -> str | None:
     """Chọn `context_id` khớp tiêu đề `## [CONTEXT: <tên>]` trong SKILL.md theo nhãn WAI-ARIA.
 
-    Chấm điểm từng bối cảnh theo số tín hiệu khớp và lấy điểm cao nhất (hòa điểm → thứ tự
-    khai báo); dưới ngưỡng tối thiểu trả None để nạp trọn SKILL.md an toàn.
+    Chấm điểm = số tín hiệu khớp của từng bối cảnh, lấy bối cảnh khớp NHIỀU nhất (hòa → thứ tự khai báo).
+    Một phòng hay nhắc tên phòng khác (vd. Buồng Khí Áp có dòng "thu ngân"), nên không lấy bối cảnh khớp đầu tiên.
     """
     corpus = _snapshot_corpus(snapshot)
     if not corpus.strip():
         return None
-    best_id, best_score = None, _MIN_CONTEXT_SCORE
+    best_id, best_score = None, 0
     for context_id, patterns in _CTX_SIGNALS:
         score = sum(1 for p in patterns if p.search(corpus))
         if score > best_score:
             best_id, best_score = context_id, score
     return best_id
+
+
+def _has_form_inputs(snapshot: Snapshot) -> bool:
+    """Trang đang mở biểu mẫu cần điền/chọn (bước quyết định dữ kiện, không phải bước bấm mở/đóng)."""
+    for r in snapshot.get("refs") or []:
+        if isinstance(r, dict) and str(r.get("role") or "") in _FORM_ROLES:
+            return True
+    return False
+
+
+def _repeat_count(ctx: StepContext) -> int:
+    """Số lần một thao tác bị LẶP LẠI không liền nhau trong phòng hiện tại (dấu hiệu model yếu đi vòng).
+
+    Đọc `memory["tried_actions_log"]` (hạ tầng ghi). Gộp các lần bấm liền nhau cùng một phần tử thành 1
+    (vd. xoay bánh số nhiều nấc là hợp lệ), rồi đếm số lần xuất hiện nhiều nhất trong cửa sổ gần đây.
+    """
+    memory = ctx.get("memory") or {}
+    log = memory.get("tried_actions_log") if isinstance(memory, dict) else None
+    if not isinstance(log, list):
+        return 0
+    screen = ctx.get("screen_index")
+    fps: list[str] = []
+    for e in log:
+        if not isinstance(e, dict) or (screen is not None and e.get("screen_index") != screen):
+            continue
+        fp = str(e.get("fingerprint") or e.get("name") or "")
+        if fp and (not fps or fps[-1] != fp):
+            fps.append(fp)
+    recent = fps[-_REPEAT_WINDOW:]
+    return max((recent.count(fp) for fp in set(recent)), default=0)
 
 
 def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
@@ -125,37 +160,39 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     - KHÔNG đếm `screen_index`/`step_index` — chỉ đọc tín hiệu WAI-ARIA của bản chụp hiện tại.
     - `model` luôn là model chat (tuyệt đối không gán `gemini-decision-1`); công cụ thị giác
       kệ 6 ảnh chỉ bật qua `use_visual_decision=True` (+ `send_image=True`).
-    - Bậc model theo rủi ro: chữ thường → rẻ nhất; biểu mẫu quan trọng (quy chế, thu ngân,
-      bàn giao OTP) → bậc trung; có alert / lỗi lặp ≥ 2 → bậc phục hồi; vẫn lỗi → bậc cao nhất.
-    - `context_id` cắt SKILL.md theo bối cảnh để giảm ~50% token; không khớp → None (nạp trọn file).
+    - Ưu tiên CHI PHÍ THẤP: mặc định model rẻ nhất (suy luận `low`, trần đầu ra nhỏ).
+      Chỉ bước điền/chọn biểu mẫu ở phòng quy chế / thu ngân / bàn giao OTP mới lên bậc rẻ vừa (`low`).
+      Alert KHÔNG tự nâng bậc (lỗi biểu mẫu ở quầy thu ngân là tình huống thường, `verify_outcome` đã phân loại);
+      chỉ nâng bậc khi thao tác thất bại liên tiếp, model đi vòng (bấm lại cùng phần tử), hoặc xin nâng cấp.
+      Không dùng bậc đắt nhất.
+    - `context_id` cắt SKILL.md theo bối cảnh để giảm token; không khớp → None (nạp trọn file).
     """
     refs = snapshot.get("refs") or []
-    has_alert = bool(snapshot.get("alerts"))
     has_otp_input = any(isinstance(r, dict) and r.get("autocomplete") == "one-time-code" for r in refs)
     failures = int(ctx.get("consecutive_failures") or 0)
     upgrade_requested = bool(ctx.get("weak_requested_upgrade"))
 
     is_visual_shelf = _detect_visual_shelf(snapshot)
     context_id = _detect_context_id(snapshot)
+    decision_form = has_otp_input or (context_id in _DECISION_CONTEXTS and _has_form_inputs(snapshot))
 
-    # --- Chọn bậc model & mức suy luận theo rủi ro của bước ---
-    if failures >= 4 or upgrade_requested:
-        model, effort = _TIER_LAST_RESORT, "high"
-        reason = "nhiều thất bại liên tiếp / model yếu xin nâng cấp: dùng bậc cao nhất để gỡ tình huống khó"
-    elif failures >= 2 or has_alert:
-        model, effort = _TIER_RECOVERY, "high"
-        reason = "có cảnh báo hoặc thất bại liên tiếp: nâng bậc phục hồi để đọc lại tình huống"
-    elif context_id == "thu_ngan" or has_otp_input:
-        # Thu ngân / bàn giao OTP: đối soát sổ 5 cột & số liệu tiền, cần cẩn thận hơn.
-        model, effort = _TIER_CAREFUL, "medium"
-        reason = "bước rủi ro cao (thu ngân / OTP): dùng bậc trung, suy luận medium"
-    elif context_id in ("khi_ap", "tien_sanh") or (context_id == "muc_luc" and not is_visual_shelf):
-        # Quy chế bảo quản / biểu mẫu đăng nhập / mã số: đọc nhãn cẩn thận, bậc rẻ vừa.
+    repeats = _repeat_count(ctx)
+
+    # --- Chọn bậc model & mức suy luận: rẻ nhất có thể, chỉ nâng khi thật cần ---
+    if failures >= 4 or upgrade_requested or repeats >= _REPEAT_RECOVERY:
+        model, effort = _TIER_RECOVERY, "low"
+        reason = "thất bại / lặp thao tác nhiều lần hoặc model yếu xin nâng cấp: bậc phục hồi, suy luận low"
+    elif failures >= 2 or repeats >= _REPEAT_CAREFUL:
+        model, effort = _TIER_CAREFUL, "low"
+        reason = "thao tác lỗi hoặc lặp lại cùng một phần tử: nâng lên bậc trung để thoát vòng lặp"
+    elif decision_form:
+        # Điền cọc / chọn bao gói theo quy chế / bàn giao OTP: cần đối chiếu dữ kiện nhưng vẫn giữ rẻ.
         model, effort = _TIER_BASIC, "low"
-        reason = "biểu mẫu / quy chế / mã số: bậc rẻ vừa, đọc nhãn cẩn thận"
+        reason = "bước điền biểu mẫu quan trọng (quy chế / thu ngân / OTP): bậc rẻ vừa, suy luận low"
     else:
+        # Model rẻ nhất: giá đầu ra rất thấp nên suy luận "low" gần như không tốn thêm mà giảm đi vòng.
         model, effort = cheapest_chat_model(), "low"
-        reason = "bước đọc chữ thường: model chat rẻ nhất"
+        reason = "bước bấm / đọc thông thường: model chat rẻ nhất, suy luận low"
 
     # --- Thị giác kệ ảnh: bật công cụ quyết định theo ảnh, model chat vẫn giữ bậc đã chọn ---
     use_visual_decision = is_visual_shelf
@@ -172,7 +209,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     return {
         "model": model,
         "reasoning_effort": effort,
-        "max_output_tokens": None,
+        "max_output_tokens": _MAX_OUTPUT_TOKENS[effort],
         "temperature": None,
         "send_image": use_visual_decision,
         "use_visual_decision": use_visual_decision,
