@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import time
 import unicodedata
 from typing import Any, Callable, Mapping
 
@@ -70,6 +71,38 @@ _CALL_CAP = 130  # < trần thật 140 — chừa biên cho retry JSON và lư�
 _ROOM_RESERVE = 20  # dành cho mỗi phòng còn lại sau phòng hiện tại
 _MIN_ALLOWANCE = 10  # mọi phòng đều được tối thiểu 10 bước
 _WARN_BEFORE_STOP = 3  # nhắc model trước khi dừng cứng(nhiều) bước
+
+# --- Phân bổ THỜI GIAN giữa các phòng ---
+# Trên máy chấm, mỗi phòng bị cắt ở ~300s ("hết thời gian — agent lặp không dừng") và các
+# phòng sau chỉ nhận phần thời gian thừa. Một phòng kẹt vòng lặp đốt hết 300s khiến phòng
+# cuối chỉ còn vài chục giây (thực đo: 51s) — chết trước khi kịp giải. Vậy agent tự giới
+# hạn: phòng nào vượt ~200s mà chưa xong thì dừng, nhường thời gian cho phòng sau.
+_ROOM_TIME_CAP_SEC = 200.0
+_ROOM_TIME_WARN_SEC = 150.0
+_ROOM_T0_KEY = "_room_t0_mono"  # không vào 3 khối chuẩn — ensure_memory_structure giữ nguyên
+
+
+def _room_elapsed_sec(ctx: Mapping[str, Any]) -> float | None:
+    """Số giây phòng hiện tại đã chạy (ghi mốc ở bước 1 của mỗi phòng vào `memory`)."""
+    memory = ctx.get("memory") if isinstance(ctx.get("memory"), dict) else None
+    if memory is None:
+        return None
+    if int(ctx.get("step_index") or 0) <= 1:
+        memory[_ROOM_T0_KEY] = time.monotonic()
+        return 0.0
+    t0 = memory.get(_ROOM_T0_KEY)
+    if not isinstance(t0, (int, float)):
+        return None
+    return max(0.0, time.monotonic() - float(t0))
+
+
+def _time_exhausted_note(elapsed: float) -> str:
+    return (
+        f"\n\n⚠ THỜI GIAN CỦA HARNESS: phòng này đã chạy {elapsed:.0f}s (hạn máy chấm ~300s/phòng, "
+        "các phòng sau chỉ nhận phần thời gian thừa). Hãy hành động DỨT KHOÁT theo con đường rõ ràng nhất; "
+        'nếu không thể hoàn thành, trả {"type": "done"} ngay để các phòng sau còn thời gian. '
+        "Trả về đúng MỘT đối tượng JSON."
+    )
 
 
 def _calls_used_estimate(ctx: Mapping[str, Any]) -> int:
@@ -180,6 +213,19 @@ def run_agent_step(
     """
     sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
 
+    # Cầu chì thời gian: phòng vượt ~200s mà chưa xong → dừng để các phòng sau còn thời gian
+    # (máy chấm cắt mỗi phòng ở ~300s và phòng sau chỉ nhận phần thừa — thực đo phòng cuối
+    # chỉ còn 51s sau khi 2 phòng kẹt đốt hết hạn của chúng).
+    elapsed = _room_elapsed_sec(ctx)
+    if elapsed is not None and elapsed > _ROOM_TIME_CAP_SEC:
+        return {
+            "type": "done",
+            "reason": (
+                f"phòng này đã chạy {elapsed:.0f}s không hoàn thành — dừng sớm để còn "
+                "thời gian cho các phòng sau"
+            ),
+        }
+
     # Cầu chì chia sẻ ngân sách: phòng vượt phần của mình → dừng để các phòng sau còn lượt gọi.
     allowance = _room_allowance(ctx)
     step_no = int(ctx.get("step_index") or 0)
@@ -192,10 +238,12 @@ def run_agent_step(
             ),
         }
 
+    time_note = _time_exhausted_note(elapsed) if elapsed is not None and elapsed > _ROOM_TIME_WARN_SEC else ""
     user_text = (
         str(ctx.get("compressed_prompt") or "")
         + _loop_nudge(ctx)
         + _failure_nudge(ctx)
+        + time_note
         + (_budget_exhausted_note(ctx, allowance) if allowance is not None else "")
     )
     send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
