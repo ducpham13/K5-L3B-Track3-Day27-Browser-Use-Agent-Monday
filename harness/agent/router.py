@@ -19,15 +19,18 @@ _VISUAL_IMG_THRESHOLD = 3
 
 # Nhận diện bối cảnh theo nhãn/region WAI-ARIA + chữ hiển thị, so trên văn bản đã BỎ DẤU + casefold
 # (không phụ thuộc id, không đếm screen_index/step_index vì thứ tự phòng đảo giữa các bộ đề).
+# Chọn bối cảnh theo SỐ tín hiệu khớp (không dừng ở tín hiệu đầu tiên) để chữ "quầy thu ngân"
+# trong dòng mục tiêu của phòng khác không làm nhận nhành bối cảnh.
 _CTX_SIGNALS: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
     (
-        "thu_ngan",
+        "muc_luc",
         (
-            re.compile(r"khay vi"),
-            re.compile(r"thu ngan"),
-            re.compile(r"so giao dich"),
-            re.compile(r"dat coc"),
-            re.compile(r"one-time-code"),
+            re.compile(r"gia trung bay"),
+            re.compile(r"hop kho"),
+            re.compile(r"ngan the"),
+            re.compile(r"can canh an ban"),
+            re.compile(r"an ban vi tri"),
+            re.compile(r"banh so"),
         ),
     ),
     (
@@ -42,13 +45,13 @@ _CTX_SIGNALS: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
         ),
     ),
     (
-        "muc_luc",
+        "thu_ngan",
         (
-            re.compile(r"gia trung bay"),
-            re.compile(r"hop kho"),
-            re.compile(r"ngan the"),
-            re.compile(r"can canh an ban"),
-            re.compile(r"an ban vi tri"),
+            re.compile(r"khay vi"),
+            re.compile(r"so giao dich"),
+            re.compile(r"dat coc"),
+            re.compile(r"one-time-code"),
+            re.compile(r"may thu ngan"),
         ),
     ),
     (
@@ -61,6 +64,9 @@ _CTX_SIGNALS: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
         ),
     ),
 )
+
+# Ngưỡng tối thiểu: bối cảnh phải khớp ít nhất số tín hiệu này mới được chọn.
+_MIN_CONTEXT_SCORE = 2
 
 
 def _strip_marks(text: str) -> str:
@@ -96,14 +102,20 @@ def _detect_visual_shelf(snapshot: Snapshot) -> bool:
 
 
 def _detect_context_id(snapshot: Snapshot) -> str | None:
-    """Chọn `context_id` khớp tiêu đề `## [CONTEXT: <tên>]` trong SKILL.md theo nhãn WAI-ARIA."""
+    """Chọn `context_id` khớp tiêu đề `## [CONTEXT: <tên>]` trong SKILL.md theo nhãn WAI-ARIA.
+
+    Chấm điểm từng bối cảnh theo số tín hiệu khớp và lấy điểm cao nhất (hòa điểm → thứ tự
+    khai báo); dưới ngưỡng tối thiểu trả None để nạp trọn SKILL.md an toàn.
+    """
     corpus = _snapshot_corpus(snapshot)
     if not corpus.strip():
         return None
+    best_id, best_score = None, _MIN_CONTEXT_SCORE
     for context_id, patterns in _CTX_SIGNALS:
-        if any(p.search(corpus) for p in patterns):
-            return context_id
-    return None
+        score = sum(1 for p in patterns if p.search(corpus))
+        if score > best_score:
+            best_id, best_score = context_id, score
+    return best_id
 
 
 def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
@@ -133,14 +145,14 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     elif failures >= 2 or has_alert:
         model, effort = _TIER_RECOVERY, "high"
         reason = "có cảnh báo hoặc thất bại liên tiếp: nâng bậc phục hồi để đọc lại tình huống"
-    elif context_id in ("thu_ngan", "khi_ap") or has_otp_input:
-        # Thu ngân / quy chế bảo quản / bàn giao OTP: đối soát số liệu & quy tắc, cần cẩn thận hơn.
+    elif context_id == "thu_ngan" or has_otp_input:
+        # Thu ngân / bàn giao OTP: đối soát sổ 5 cột & số liệu tiền, cần cẩn thận hơn.
         model, effort = _TIER_CAREFUL, "medium"
-        reason = "bước rủi ro cao (quy chế / thu ngân / OTP): dùng bậc trung, suy luận medium"
-    elif context_id == "tien_sanh" or (context_id == "muc_luc" and not is_visual_shelf):
-        # Biểu mẫu đăng nhập / ổ khóa số: đọc biểu mẫu cẩn thận hơn chữ thường nhưng vẫn rẻ.
+        reason = "bước rủi ro cao (thu ngân / OTP): dùng bậc trung, suy luận medium"
+    elif context_id in ("khi_ap", "tien_sanh") or (context_id == "muc_luc" and not is_visual_shelf):
+        # Quy chế bảo quản / biểu mẫu đăng nhập / mã số: đọc nhãn cẩn thận, bậc rẻ vừa.
         model, effort = _TIER_BASIC, "low"
-        reason = "biểu mẫu / mã số: bậc rẻ vừa, đọc nhãn cẩn thận"
+        reason = "biểu mẫu / quy chế / mã số: bậc rẻ vừa, đọc nhãn cẩn thận"
     else:
         model, effort = cheapest_chat_model(), "low"
         reason = "bước đọc chữ thường: model chat rẻ nhất"
