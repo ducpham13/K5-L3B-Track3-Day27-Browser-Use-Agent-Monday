@@ -226,6 +226,9 @@ def _handle_stamp_evidence(
         for u in (memory.get("unverified_hypotheses") or [])
         if isinstance(u, dict) and _STAMP_RE.fullmatch(str(u.get("value") or ""))
     ]
+    flat_cand = str(memory.get("_stamp_candidate") or "")
+    if flat_cand and _STAMP_RE.fullmatch(flat_cand) and flat_cand not in candidates:
+        candidates.append(flat_cand)
     if not stamps and not candidates:
         return
 
@@ -256,19 +259,17 @@ def _handle_stamp_evidence(
         return
 
     if not unlocked:
-        # Ổ khóa còn ĐANG KHÓA (hoặc chưa có bằng chứng mở): chỉ ghi ứng viên chưa xác thực.
-        # Danh sách NHIỀU mã trên 1 trang (dropdown chọn tem / sổ giao dịch) là nhiễu —
-        # không được ghi đè ứng viên cận cảnh đã ghi trước đó (chỉ cận cảnh đơn mã mới ghi đè).
         new_stamps = list(dict.fromkeys(stamps))
         existing_candidate = any(
             isinstance(u, dict) and u.get("key") == "stamp_candidate"
             for u in (memory.get("unverified_hypotheses") or [])
-        )
+        ) or bool(memory.get("_stamp_candidate"))
         if existing_candidate and len(new_stamps) > 1:
             return
         for stamp in new_stamps:
             line = next((ln.strip() for ln in combined.splitlines() if stamp in ln), stamp)
             _put_unverified(memory, "stamp_candidate", stamp, step=step, exact_text=line)
+            memory["_stamp_candidate"] = stamp
         return
 
     # Đã có bằng chứng mở khóa: ưu tiên tem đang cầm trên trang, rồi tem trong `statuses`,
