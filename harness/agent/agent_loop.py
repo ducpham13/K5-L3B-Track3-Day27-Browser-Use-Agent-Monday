@@ -1,9 +1,44 @@
 """Mô-đun [6] — Vòng suy luận 1 bước gọi LLM thật có đo lường (`harness/agent/agent_loop.py`)."""
 from __future__ import annotations
 
+import re
+import unicodedata
 from typing import Any, Callable, Mapping
 
 from harness.runtime.types import Snapshot, StepContext
+
+
+def _shelf_images(snapshot: Snapshot) -> list[dict[str, Any]]:
+    return [
+        r
+        for r in (snapshot.get("refs") or [])
+        if r.get("role") == "img" and re.search(r"vị trí \d$", str(r.get("name") or ""), re.IGNORECASE)
+    ]
+
+
+def _guard_shelf_action(snapshot: Snapshot, action: dict[str, Any]) -> dict[str, Any]:
+    """visual_triage_shelf chỉ đọc được ảnh kệ sau khi giật dây bật đèn.
+
+    Nếu model gọi công cụ thị giác khi kệ chưa có ảnh mà phòng còn nút đèn,
+    chuyển hành động thành bấm bật đèn (bước 1) — gọi lại vision ở bước sau
+    tránh NO_SHELF_IMAGES → VISION_FAILED ngay lập tức.
+    """
+    if not isinstance(action, dict) or action.get("type") != "visual_triage_shelf":
+        return action
+    if _shelf_images(snapshot):
+        return action
+    for r in snapshot.get("refs") or []:
+        name = str(r.get("name") or "")
+        if r.get("role") == "button" and r.get("region") == "Căn phòng" and re.search(r"đèn", name, re.IGNORECASE):
+            return {
+                "type": "click_ref",
+                "ref": r["ref"],
+                "name": name,
+                "role": "button",
+                "region": r.get("region", ""),
+                "reason": "bật đèn kệ trước khi gọi visual_triage_shelf (kệ chưa có ảnh)",
+            }
+    return action
 
 
 def _extract_action(resp: Any) -> dict[str, Any] | None:
@@ -30,6 +65,30 @@ def _locked_tool(action: Mapping[str, Any], route: Mapping[str, Any]) -> bool:
     return str(action.get("type") or "") == _VISION_ACTION and not route.get("use_visual_decision", False)
 
 
+def _loop_nudge(ctx: Mapping[str, Any]) -> str:
+    """Nhắc nhẹ khi 3 thao tác gần nhất lặp cùng một phần tử mà không có tiến triển.
+
+    Xoay bánh số (`Bánh số k: tăng`) là lặp HỢP LỆ (mỗi nấc một lần bấm) — không nhắc.
+    """
+    memory = ctx.get("memory") or {}
+    log = memory.get("tried_actions_log") if isinstance(memory, Mapping) else None
+    if not isinstance(log, list):
+        return ""
+    recent = [str(e.get("fingerprint") or "") for e in log[-3:] if isinstance(e, Mapping)]
+    if len(recent) < 3 or len(set(recent)) != 1 or not recent[0]:
+        return ""
+    decomposed = unicodedata.normalize("NFD", recent[0])
+    folded = "".join(ch for ch in decomposed if not unicodedata.combining(ch)).casefold()
+    if re.search(r"banh so", folded):
+        return ""
+    return (
+        "\n\n⚠ LƯU Ý CỦA HARNESS: 3 thao tác gần nhất đều lặp cùng một phần tử mà chưa có tiến triển. "
+        "Nếu thao tác này không còn hiệu quả, hãy chọn MỘT hành động khác trên trang "
+        "(mở/đóng cận cảnh khác, điền/select biểu mẫu, hoặc done nếu nhiệm vụ đã xong). "
+        "Trả về đúng MỘT đối tượng JSON."
+    )
+
+
 def run_agent_step(
     snapshot: Snapshot,
     route: Mapping[str, Any],
@@ -38,12 +97,13 @@ def run_agent_step(
 ) -> dict[str, Any] | None:
     """1-call mặc định + retry JSON khi lỗi cú pháp (tối đa 2/3 calls).
 
-    Chốt an toàn rẻ: nếu model chọn `visual_triage_shelf` khi router CHƯA bật thị giác (kệ ảnh chưa hiện),
-    hỏi lại đúng 1 lần kèm lưu ý; vẫn sai → trả `wait` (quan sát lại) thay vì để runtime đánh trượt phòng.
+    Chốt an toàn rẻ khi model chọn `visual_triage_shelf` sớm:
+    - nếu kệ ảnh chưa có (đèn chưa bật) mà phòng còn nút đèn → chuyển thành bấm bật đèn;
+    - nếu router chưa mở thị giác (`use_visual_decision=false`) → hỏi lại đúng 1 lần kèm lưu ý;
+      vẫn sai → trả `wait` (quan sát lại) thay vì để runtime đánh trượt phòng.
     """
-    _ = snapshot
     sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
-    user_text = str(ctx.get("compressed_prompt") or "")
+    user_text = str(ctx.get("compressed_prompt") or "") + _loop_nudge(ctx)
     send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
 
     resp = llm_tools["call_chat"](
@@ -58,8 +118,9 @@ def run_agent_step(
 
     action = _extract_action(resp)
     if action is not None:
-        if not _locked_tool(action, route):
-            return action
+        guarded = _guard_shelf_action(snapshot, action)
+        if not _locked_tool(guarded, route):
+            return guarded
         fix_resp = llm_tools["call_chat"](
             system_prompt=sys_p,
             user_text=user_text + _LOCKED_TOOL_NOTE,
@@ -70,8 +131,10 @@ def run_agent_step(
             send_image=send_img,
         )
         fixed = _extract_action(fix_resp)
-        if fixed is not None and not _locked_tool(fixed, route):
-            return fixed
+        if fixed is not None:
+            fixed = _guard_shelf_action(snapshot, fixed)
+            if not _locked_tool(fixed, route):
+                return fixed
         return {"type": "wait", "reason": "công cụ thị giác chưa khả dụng (kệ ảnh chưa hiện) — quan sát lại trang"}
 
     raw_text = str(resp.get("text", "")) if isinstance(resp, Mapping) else ""
@@ -90,4 +153,7 @@ def run_agent_step(
         max_output_tokens=route.get("max_output_tokens"),
         temperature=0.0,
     )
-    return _extract_action(retry_resp)
+    retry_action = _extract_action(retry_resp)
+    if retry_action is not None:
+        return _guard_shelf_action(snapshot, retry_action)
+    return None

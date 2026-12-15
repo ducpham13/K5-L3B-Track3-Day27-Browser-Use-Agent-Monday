@@ -14,7 +14,7 @@ _TIER_CAREFUL = "gemini-3.5-flash-lite"
 _TIER_RECOVERY = "gemini-3.8-flash"  # chỉ khi thất bại liên tiếp; KHÔNG dùng gemini-4-hydrogen (đắt nhất)
 
 # Trần token đầu ra (đã gồm token suy luận) theo mức suy luận: đủ cho 1 hành động JSON, chặn suy luận lan man.
-_MAX_OUTPUT_TOKENS = {"none": 512, "low": 1536}
+_MAX_OUTPUT_TOKENS = {"none": 512, "low": 1536, "medium": 2048}
 
 # Phát hiện đi vòng: cùng một phần tử bị bấm lại (không liền nhau) nhiều lần trong cửa sổ thao tác gần đây.
 _REPEAT_WINDOW = 12
@@ -180,8 +180,8 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
 
     # --- Chọn bậc model & mức suy luận: rẻ nhất có thể, chỉ nâng khi thật cần ---
     if failures >= 4 or upgrade_requested or repeats >= _REPEAT_RECOVERY:
-        model, effort = _TIER_RECOVERY, "low"
-        reason = "thất bại / lặp thao tác nhiều lần hoặc model yếu xin nâng cấp: bậc phục hồi, suy luận low"
+        model, effort = _TIER_RECOVERY, "medium"
+        reason = "thất bại / lặp thao tác nhiều lần hoặc model yếu xin nâng cấp: bậc phục hồi, suy luận medium để thoát vòng lặp"
     elif failures >= 2 or repeats >= _REPEAT_CAREFUL:
         model, effort = _TIER_CAREFUL, "low"
         reason = "thao tác lỗi hoặc lặp lại cùng một phần tử: nâng lên bậc trung để thoát vòng lặp"

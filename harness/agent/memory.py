@@ -202,8 +202,10 @@ def _unlock_action_evidence(memory: dict[str, Any]) -> bool:
     for entry in memory.get("tried_actions_log") or []:
         if not isinstance(entry, dict) or not entry.get("ok"):
             continue
-        fp = _strip_marks(" ".join([str(entry.get("name") or ""), str(entry.get("fingerprint") or "")]))
-        if _UNLOCK_ACTION_RE.search(fp):
+        # Chỉ khớp TÊN NÚT: region/fingerprint hay chứa cụm "mở khóa" ở nút thường
+        # (vd. «Xác nhận» trong region "Kích hoạt mở khóa tủ kính...") — không phải thao tác mở khóa.
+        name = _strip_marks(str(entry.get("name") or ""))
+        if _UNLOCK_ACTION_RE.search(name):
             return True
     return False
 
@@ -212,8 +214,6 @@ def _handle_stamp_evidence(
     snapshot: Snapshot,
     memory: dict[str, Any],
     step: int,
-    *,
-    room_changed: bool = False,
 ) -> None:
     """Nhóm A: mã tem `LC-xx` chỉ được thăng cấp thành dữ kiện bền khi có bằng chứng đã mở khóa đồng."""
     text = str(snapshot.get("text") or "")
@@ -229,15 +229,17 @@ def _handle_stamp_evidence(
     if not stamps and not candidates:
         return
 
-    # Bằng chứng mở khóa: cụm "mở kho" gắn với Hộp khóa đồng trong DOM (hoặc đang cầm ấn bản),
-    # hoặc một lượt bấm mở chốt đã OK trong tried_actions_log; và không còn dấu hiệu ĐANG KHÓA.
+    # Bằng chứng mở khóa: cụm "mở khóa" gắn với Hộp khóa đồng trong DOM (hoặc đang cầm ấn bản),
+    # hoặc một lượt bấm nút mở chốt đã OK trong tried_actions_log; và không còn dấu hiệu ĐANG KHÓA.
+    # Lưu ý: `room_changed` KHÔNG đủ làm bằng chứng — rời phòng không chứng tỏ ổ khóa đã mở
+    # (phép thử cặp A: tem nhìn khi còn khóa phải bị chặn ở quầy thu ngân).
     carrying = _CARRYING_RE.search(combined)
     dom_unlock = (
         bool(_UNLOCK_PHRASE_RE.search(folded))
         and (bool(_LOCKBOX_RE.search(folded)) or bool(carrying))
     )
     action_unlock = _unlock_action_evidence(memory)
-    unlocked = (dom_unlock or action_unlock or room_changed) and not _STILL_LOCKED_RE.search(folded)
+    unlocked = (dom_unlock or action_unlock) and not _STILL_LOCKED_RE.search(folded)
 
     # Đã có tem đã xác thực: chỉ thay khi trang xác nhận đang cầm MỘT ấn bản khác.
     # Các mã `LC-xx` khác xuất hiện sau này (dropdown chọn tem, sổ giao dịch) là dữ kiện
@@ -255,7 +257,16 @@ def _handle_stamp_evidence(
 
     if not unlocked:
         # Ổ khóa còn ĐANG KHÓA (hoặc chưa có bằng chứng mở): chỉ ghi ứng viên chưa xác thực.
-        for stamp in dict.fromkeys(stamps):
+        # Danh sách NHIỀU mã trên 1 trang (dropdown chọn tem / sổ giao dịch) là nhiễu —
+        # không được ghi đè ứng viên cận cảnh đã ghi trước đó (chỉ cận cảnh đơn mã mới ghi đè).
+        new_stamps = list(dict.fromkeys(stamps))
+        existing_candidate = any(
+            isinstance(u, dict) and u.get("key") == "stamp_candidate"
+            for u in (memory.get("unverified_hypotheses") or [])
+        )
+        if existing_candidate and len(new_stamps) > 1:
+            return
+        for stamp in new_stamps:
             line = next((ln.strip() for ln in combined.splitlines() if stamp in ln), stamp)
             _put_unverified(memory, "stamp_candidate", stamp, step=step, exact_text=line)
         return
@@ -341,7 +352,7 @@ def update_memory(
     events = _read_page_events(memory, ctx)
 
     _extract_durable_facts(snapshot, memory, step)
-    _handle_stamp_evidence(snapshot, memory, step, room_changed=events["room_changed"])
+    _handle_stamp_evidence(snapshot, memory, step)
     _demote_form_state(snapshot, memory, events)
 
     # Giữ tương thích: các biến này dùng cho mở rộng sau (nén ngữ cảnh / suy luận ở agent_loop).
