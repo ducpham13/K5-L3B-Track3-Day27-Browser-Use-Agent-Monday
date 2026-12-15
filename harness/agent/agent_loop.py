@@ -60,6 +60,82 @@ _LOCKED_TOOL_NOTE = (
 )
 
 
+# --- Phân bổ ngân sách lượt gọi giữa các phòng ---
+# Trần thật của lượt chạy là `max_calls_per_run` (budget.json, FROZEN). Nếu một phòng kẹt
+# vòng lặp đốt hết trần, các phòng sau sẽ chết ngay khi khởi động (BudgetExceededError ở
+# bước 0). Vậy agent tự chia sẻ: ước lượng số lượt đã dùng, dành một phần cho các phòng
+# còn lại, và trả `done` khi phòng hiện tại vượt phần của mình (phòng kẹt 60 bước vốn
+# đã thất bại — dừng sớm giữ cơ hội cho phòng sau).
+_CALL_CAP = 130  # < trần thật 140 — chừa biên cho retry JSON và lượt gọi thị giác
+_ROOM_RESERVE = 20  # dành cho mỗi phòng còn lại sau phòng hiện tại
+_MIN_ALLOWANCE = 10  # mọi phòng đều được tối thiểu 10 bước
+_WARN_BEFORE_STOP = 3  # nhắc model trước khi dừng cứng(nhiều) bước
+
+
+def _calls_used_estimate(ctx: Mapping[str, Any]) -> int:
+    """Ước lượng số lượt gọi API đã dùng trong lượt chạy (mỗi bước ≈ 1 lượt)."""
+    memory = ctx.get("memory") or {}
+    log = memory.get("tried_actions_log") if isinstance(memory, Mapping) else None
+    entries = [e for e in log if isinstance(e, Mapping)] if isinstance(log, list) else []
+    screen = ctx.get("screen_index")
+    if isinstance(screen, int):
+        # Bước `wait` / thị giác không vào nhật ký — đếm phần chênh lệch trong phòng hiện tại.
+        logged_here = sum(1 for e in entries if e.get("screen_index") == screen)
+        steps_here = max(0, int(ctx.get("step_index") or 0) - 1)
+        return len(entries) + max(0, steps_here - logged_here)
+    return len(entries)
+
+
+def _room_allowance(ctx: Mapping[str, Any]) -> int | None:
+    """Số bước tối đa của phòng hiện tại sau khi dành ngân sách cho các phòng còn lại."""
+    screen = ctx.get("screen_index")
+    if not isinstance(screen, int):
+        return None
+    rooms_after = max(0, 3 - screen)  # lượt chạy có 4 phòng (screen 0..3)
+    used = _calls_used_estimate(ctx)
+    return max(_MIN_ALLOWANCE, _CALL_CAP - used - _ROOM_RESERVE * rooms_after)
+
+
+def _budget_exhausted_note(ctx: Mapping[str, Any], allowance: int) -> str:
+    return (
+        f"\n\n⚠ NGÂN SÁCH CỦA HARNESS: lượt chạy chỉ có tổng cộng ~140 lượt gọi API cho TẤT CẢ các phòng. "
+        f"Phòng này còn dưới {_WARN_BEFORE_STOP} bước. Nếu không thể hoàn thành trong vài bước tới, "
+        'hãy trả {"type": "done"} ngay để dành ngân sách cho các phòng sau (đừng cố thử liệu). '
+        "Còn nếu thấy con đường rõ ràng thì hành động dứt khoát theo nó. Trả về đúng MỘT đối tượng JSON."
+        if int(ctx.get("step_index") or 0) >= allowance - _WARN_BEFORE_STOP
+        else ""
+    )
+
+
+def _failure_nudge(ctx: Mapping[str, Any]) -> str:
+    """Nhắc mạnh khi CHUỖI thao tác gần nhất đều THẤT BẠI (trang từ chối / bị chặn cổng an ninh).
+
+    Khác `_loop_nudge` (bắt lặp cùng một phần tử): chuỗi thất bại có thể trên NHIỀU phần tử
+    khác nhau (điền thử từng giá trị sai, bấm lần lượt các nút bị từ chối) — model phải đổi
+    hẳn cách tiếp cận chứ không phải chỉ đổi phần tử.
+    """
+    memory = ctx.get("memory") or {}
+    log = memory.get("tried_actions_log") if isinstance(memory, Mapping) else None
+    if not isinstance(log, list):
+        return ""
+    screen = ctx.get("screen_index")
+    recent = [
+        e for e in log[-8:]
+        if isinstance(e, Mapping) and (not isinstance(screen, int) or e.get("screen_index") == screen)
+    ]
+    if len(recent) < 3 or any(e.get("ok") is not False for e in recent[-3:]):
+        return ""
+    last = recent[-1]
+    detail = str(last.get("detail") or last.get("error_code") or "")[:140]
+    return (
+        "\n\n⚠ LƯU Ý CỦA HARNESS: các thao tác gần đây ĐỀU bị trang từ chối/thất bại"
+        + (f' (lần cuối: «{last.get("name", "")}» — {detail})' if detail else "")
+        + ". ĐỪNG lặp lại kiểu thao tác này. Hãy đổi HẲN cách tiếp cận: mở cận cảnh/khu vực khác, "
+        "chọn phần tử khác cùng vai trò, đọc lại dữ kiện đã xác thực trước khi điền, hoặc quan sát lại "
+        "bằng wait nếu trang đang đổi trạng thái. Trả về đúng MỘT đối tượng JSON."
+    )
+
+
 def _locked_tool(action: Mapping[str, Any], route: Mapping[str, Any]) -> bool:
     """Model chọn công cụ thị giác khi router chưa mở (`use_visual_decision=False`) → runtime sẽ đánh trượt phòng."""
     return str(action.get("type") or "") == _VISION_ACTION and not route.get("use_visual_decision", False)
@@ -103,7 +179,25 @@ def run_agent_step(
       vẫn sai → trả `wait` (quan sát lại) thay vì để runtime đánh trượt phòng.
     """
     sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
-    user_text = str(ctx.get("compressed_prompt") or "") + _loop_nudge(ctx)
+
+    # Cầu chì chia sẻ ngân sách: phòng vượt phần của mình → dừng để các phòng sau còn lượt gọi.
+    allowance = _room_allowance(ctx)
+    step_no = int(ctx.get("step_index") or 0)
+    if allowance is not None and step_no > allowance:
+        return {
+            "type": "done",
+            "reason": (
+                f"hết phần ngân sách lượt gọi của phòng này (bước {step_no} > phần {allowance}) — "
+                "dừng để còn ngân sách cho các phòng sau"
+            ),
+        }
+
+    user_text = (
+        str(ctx.get("compressed_prompt") or "")
+        + _loop_nudge(ctx)
+        + _failure_nudge(ctx)
+        + (_budget_exhausted_note(ctx, allowance) if allowance is not None else "")
+    )
     send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
 
     resp = llm_tools["call_chat"](
